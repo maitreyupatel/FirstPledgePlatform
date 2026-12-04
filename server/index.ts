@@ -6,8 +6,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 
-// Load environment variables
-dotenv.config();
+// Load .env for local runs, never under Vitest: the developer .env points at
+// PRODUCTION, and dotenv fills every key a test deleted or left unset.
+if (!process.env.VITEST) dotenv.config();
 
 import {
   VetIngredientResult,

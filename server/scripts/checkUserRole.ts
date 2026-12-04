@@ -1,7 +1,39 @@
+/**
+ * Check a user's admin role; with --promote, grant it.
+ *
+ *   npm run check:role -- <email>             read-only: prints the profile and
+ *                                             what --promote would change
+ *   npm run check:role -- <email> --promote   inserts or updates the
+ *                                             user_profiles row with role admin
+ *
+ * --promote writes, so against a remote project it refuses to run unless the
+ * shell sets CONFIRM_SUPABASE_PROJECT_REF=<project-ref> for this run
+ * (lib/remoteGuard.ts).
+ */
 import dotenv from "dotenv";
-dotenv.config();
-
 import { createClient } from "@supabase/supabase-js";
+import { assertWriteTargetConfirmed } from "./lib/remoteGuard";
+
+const { parsed: dotenvParsed } = dotenv.config();
+
+const args = process.argv.slice(2);
+const promote = args.indexOf("--promote") !== -1;
+const email = args.filter((a) => a.indexOf("--") !== 0)[0];
+
+if (!email) {
+  console.error("Usage: npm run check:role -- <email> [--promote]");
+  console.error("  Without --promote nothing is written; the script reports what --promote would change.");
+  process.exit(1);
+}
+
+if (promote) {
+  try {
+    assertWriteTargetConfirmed({ script: "check:role --promote", env: process.env, dotenvParsed });
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : e);
+    process.exit(1);
+  }
+}
 
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -22,14 +54,14 @@ async function checkUserRole(email: string) {
   try {
     // Get user from auth
     const { data: { users }, error: listError } = await supabase.auth.admin.listUsers();
-    
+
     if (listError) {
       console.error("Error listing users:", listError);
       return;
     }
 
     const user = users.find(u => u.email === email);
-    
+
     if (!user) {
       console.error(`❌ User with email ${email} not found`);
       return;
@@ -46,8 +78,12 @@ async function checkUserRole(email: string) {
 
     if (profileError) {
       console.error("❌ Error fetching profile:", profileError);
+      if (!promote) {
+        console.log("No change made. With --promote this would create the profile with the admin role.");
+        return;
+      }
       console.log("Creating profile with admin role...");
-      
+
       // Create profile with admin role
       const { error: insertError } = await supabase
         .from("user_profiles")
@@ -64,10 +100,14 @@ async function checkUserRole(email: string) {
       }
     } else {
       console.log(`Current role: ${profile.role}`);
-      
+
       if (profile.role !== "admin") {
+        if (!promote) {
+          console.log(`No change made. With --promote this would change the role from "${profile.role}" to admin.`);
+          return;
+        }
         console.log("⚠️  User does not have admin role. Updating...");
-        
+
         const { error: updateError } = await supabase
           .from("user_profiles")
           .update({ role: "admin" })
@@ -87,7 +127,5 @@ async function checkUserRole(email: string) {
   }
 }
 
-const email = process.argv[2] || "maitreypatel4703@gmail.com";
-console.log(`Checking role for: ${email}\n`);
+console.log(`Checking role for: ${email}${promote ? " (--promote)" : " (read-only)"}\n`);
 checkUserRole(email).then(() => process.exit(0));
-

@@ -1,15 +1,21 @@
 /**
  * Script to clear all products and ingredients from Supabase
  * Use with caution - this will delete all data!
- * Run with: npm run tsx server/scripts/clearDatabase.ts
+ * Run with: npm run clear:database
+ * Against a remote project it refuses to run unless the shell sets
+ * CONFIRM_SUPABASE_PROJECT_REF=<project-ref> for this run (lib/remoteGuard.ts).
  */
 
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
+import { assertWriteTargetConfirmed } from "./lib/remoteGuard";
 
-dotenv.config();
+const { parsed: dotenvParsed } = dotenv.config();
 
 async function clearDatabase() {
+  // Before the warning and the countdown: a refusal must come at once
+  assertWriteTargetConfirmed({ script: "clear:database", env: process.env, dotenvParsed });
+
   console.log("⚠️  WARNING: This will delete ALL products and ingredients!");
   console.log("Press Ctrl+C to cancel, or wait 3 seconds to continue...\n");
   
@@ -75,5 +81,8 @@ async function clearDatabase() {
   }
 }
 
-clearDatabase();
+clearDatabase().catch((e) => {
+  console.error(e instanceof Error ? e.message : e);
+  process.exit(1);
+});
 

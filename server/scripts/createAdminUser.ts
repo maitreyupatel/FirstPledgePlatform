@@ -1,7 +1,14 @@
 /**
  * Script to create an admin user in Supabase
- * Usage: npm run tsx server/scripts/createAdminUser.ts <email> <password>
- * 
+ * Usage: npm run create:admin -- <email>
+ *   The password is read from NEW_ADMIN_PASSWORD (at least 12 characters),
+ *   never from the command line, where it would land in shell history.
+ *   Set it without echoing it into history, for example:
+ *     bash:       read -rs NEW_ADMIN_PASSWORD && export NEW_ADMIN_PASSWORD
+ *     PowerShell: $env:NEW_ADMIN_PASSWORD = Read-Host "Password"
+ *   Against a remote project the script refuses to run unless the shell also
+ *   sets CONFIRM_SUPABASE_PROJECT_REF=<project-ref> (lib/remoteGuard.ts).
+ *
  * This script:
  * 1. Creates a user in Supabase Auth
  * 2. Creates a user profile with admin role
@@ -9,12 +16,18 @@
 
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
+import { assertWriteTargetConfirmed } from "./lib/remoteGuard";
 
 // Load environment variables FIRST before importing anything that uses them
-dotenv.config();
+const { parsed: dotenvParsed } = dotenv.config();
+
+const MIN_PASSWORD_LENGTH = 12;
 
 // Create Supabase admin client directly (bypassing middleware to avoid module load issues)
 function getSupabaseAdminClient() {
+  // Refuses a remote project unless the shell confirms it for this run
+  assertWriteTargetConfirmed({ script: "create:admin", env: process.env, dotenvParsed });
+
   const supabaseUrl = process.env.SUPABASE_URL;
   const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   
@@ -101,22 +114,25 @@ async function createAdminUser(email: string, password: string) {
 // Get command line arguments
 const args = process.argv.slice(2);
 
-if (args.length < 2) {
-  console.error("Usage: npm run tsx server/scripts/createAdminUser.ts <email> <password>");
-  console.error("\nExample:");
-  console.error('  npm run tsx server/scripts/createAdminUser.ts admin@example.com "SecurePassword123!"');
+if (args.length !== 1) {
+  console.error("Usage: npm run create:admin -- <email>");
+  console.error("  with NEW_ADMIN_PASSWORD set in the shell (see the header of server/scripts/createAdminUser.ts).");
+  if (args.length > 1) {
+    console.error("\nThe password is no longer accepted as an argument: it would land in shell history.");
+  }
   process.exit(1);
 }
 
-const [email, password] = args;
+const email = args[0];
+const password = process.env.NEW_ADMIN_PASSWORD ?? "";
 
 if (!email || !password) {
-  console.error("Error: Email and password are required");
+  console.error("Error: an email argument and NEW_ADMIN_PASSWORD are required");
   process.exit(1);
 }
 
-if (password.length < 6) {
-  console.error("Error: Password must be at least 6 characters long");
+if (password.length < MIN_PASSWORD_LENGTH) {
+  console.error(`Error: Password must be at least ${MIN_PASSWORD_LENGTH} characters long`);
   process.exit(1);
 }
 

@@ -2,6 +2,10 @@ import { defineConfig } from "vitest/config";
 import path from "node:path";
 
 export default defineConfig({
+  // Never read .env* files. Vite would load their VITE_* keys into
+  // process.env and import.meta.env for every test, and the developer .env
+  // points at PRODUCTION. Tests set the environment they need themselves.
+  envDir: false,
   test: {
     globals: true,
     environment: "node",

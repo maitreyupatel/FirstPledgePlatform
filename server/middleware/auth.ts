@@ -4,7 +4,8 @@
  */
 
 import dotenv from 'dotenv';
-dotenv.config();
+// Never under Vitest: the developer .env points at PRODUCTION (see server/index.ts)
+if (!process.env.VITEST) dotenv.config();
 
 import { Request, Response, NextFunction } from 'express';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
