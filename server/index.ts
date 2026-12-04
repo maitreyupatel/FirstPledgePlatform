@@ -22,6 +22,7 @@ import { FSSAI_LABELLING_URL } from "./services/genericDeclarations";
 import { requireAuth, optionalAuth } from "./middleware/auth";
 import { jsonProduct, jsonText } from "./middleware/jsonBody";
 import { apiErrorHandler } from "./middleware/errorHandler";
+import { apiLimiter, cronLimiter } from "./middleware/rateLimit";
 import { buildCronRouter } from "./routes/cron";
 import { buildAdminReingestRouter } from "./routes/adminReingest";
 import { summarizeIngestRun } from "./services/ingestTelemetry";
@@ -188,6 +189,12 @@ app.use(
 // single anonymous request could crash the process (GHSA-27r3-jxmh-p828).
 // Routes that read req.body parse it themselves, after requireAuth
 // (middleware/jsonBody.ts).
+
+// Rate limits, per client IP (middleware/rateLimit.ts). After cors, so CORS
+// preflights are answered before any limiter. /api/health is exempt; cron
+// has its own, much lower limit.
+app.use("/api/cron", cronLimiter);
+app.use("/api", apiLimiter);
 
 app.get("/api/health", async (_req, res) => {
   // Catalog freshness rides along so external monitors can detect a silent
@@ -463,6 +470,18 @@ app.post("/api/products/:id/merge", requireAuth, async (req, res) => {
   }
 });
 
+// AI-spend budget: vet-ingredients and the single-ingredient refresh share
+// it. Mounted after requireAuth, so it is keyed per admin identity, not per
+// network (the general per-IP /api limit applies as well).
+const vetIngredientsLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  keyGenerator: (req) => "user:" + String((req as any).user?.id ?? "unknown"),
+  message: { error: "Too many requests. Please wait a minute before trying again." },
+});
+
 // Admin API for ingredient analysis management
 app.get("/api/admin/ingredient-analyses/:name", requireAuth, async (req, res) => {
   try {
@@ -490,7 +509,7 @@ app.get("/api/admin/ingredient-analyses/:name", requireAuth, async (req, res) =>
   }
 });
 
-app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, async (req, res) => {
+app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, vetIngredientsLimiter, async (req, res) => {
   try {
     if (!aiVettingService) {
       return res.status(503).json({ error: "AI Vetting Service not available" });
@@ -545,14 +564,6 @@ app.get("/api/admin/ingredient-analyses", requireAuth, async (req, res) => {
     console.error("Error listing analyses:", error);
     res.status(500).json({ error: "Failed to list analyses" });
   }
-});
-
-const vetIngredientsLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many requests. Please wait a minute before trying again." },
 });
 
 // Admin-only (CLAUDE.md contract): vetting triggers AI/search spend and writes
