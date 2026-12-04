@@ -20,6 +20,8 @@ import { AIVettingService } from "./services/aiVettingService";
 import { CitationService } from "./services/citationService";
 import { FSSAI_LABELLING_URL } from "./services/genericDeclarations";
 import { requireAuth, optionalAuth } from "./middleware/auth";
+import { jsonProduct, jsonText } from "./middleware/jsonBody";
+import { apiErrorHandler } from "./middleware/errorHandler";
 import { buildCronRouter } from "./routes/cron";
 import { buildAdminReingestRouter } from "./routes/adminReingest";
 import { summarizeIngestRun } from "./services/ingestTelemetry";
@@ -110,6 +112,8 @@ try {
 }
 
 const app = express();
+// No framework fingerprint in responses (2026-12 hardening)
+app.disable("x-powered-by");
 
 // Behind Vercel's proxy the client IP arrives in X-Forwarded-For. Without
 // trust proxy, express-rate-limit keys every request on the proxy IP —
@@ -180,7 +184,10 @@ app.use(
     credentials: true,
   }),
 );
-app.use(express.json());
+// No app-wide JSON parser: one ran before routing and before auth, so a
+// single anonymous request could crash the process (GHSA-27r3-jxmh-p828).
+// Routes that read req.body parse it themselves, after requireAuth
+// (middleware/jsonBody.ts).
 
 app.get("/api/health", async (_req, res) => {
   // Catalog freshness rides along so external monitors can detect a silent
@@ -309,29 +316,14 @@ app.get("/api/products", optionalAuth, async (req, res) => {
     res.json(products);
   } catch (error) {
     console.error("Error in /api/products:", error);
-    const errorDetails = error instanceof Error ? {
-      message: error.message,
-      name: error.name,
-      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
-    } : { message: String(error) };
-    
-    // Check if it's a storage initialization error
-    if (error instanceof Error && error.message.includes("Supabase")) {
-      res.status(500).json({ 
-        error: "Database connection failed",
-        message: "Unable to connect to Supabase. Please check environment variables.",
-        details: {
-          hasSupabaseUrl: !!process.env.SUPABASE_URL,
-          hasServiceRoleKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
-          errorMessage: error.message
-        }
-      });
-    } else {
-      res.status(500).json({ 
-        error: "Failed to list products",
-        details: errorDetails
-      });
-    }
+    // Public endpoint: the error text (configuration names, storage messages)
+    // is for the server log and local development only.
+    res.status(500).json({
+      error: "Failed to list products",
+      ...(process.env.NODE_ENV === "development"
+        ? { details: error instanceof Error ? error.message : String(error) }
+        : {}),
+    });
   }
 });
 
@@ -351,15 +343,17 @@ app.get("/api/products/:id", optionalAuth, async (req, res) => {
     res.json(product);
   } catch (error) {
     console.error("Error fetching product:", error);
-    res.status(500).json({ 
+    res.status(500).json({
       error: "Failed to fetch product",
-      details: error instanceof Error ? error.message : String(error)
+      ...(process.env.NODE_ENV === "development"
+        ? { details: error instanceof Error ? error.message : String(error) }
+        : {}),
     });
   }
 });
 
 // Admin routes (auth required)
-app.post("/api/products", requireAuth, async (req, res) => {
+app.post("/api/products", requireAuth, jsonProduct, async (req, res) => {
   const parsed = productCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -383,7 +377,7 @@ app.post("/api/products", requireAuth, async (req, res) => {
   }
 });
 
-app.patch("/api/products/:id", requireAuth, async (req, res) => {
+app.patch("/api/products/:id", requireAuth, jsonProduct, async (req, res) => {
   const parsed = productUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -563,7 +557,7 @@ const vetIngredientsLimiter = rateLimit({
 
 // Admin-only (CLAUDE.md contract): vetting triggers AI/search spend and writes
 // to the shared analysis cache — not something anonymous callers may drive.
-app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, async (req, res) => {
+app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, jsonText, async (req, res) => {
   const parsedPayload = vetIngredientsSchema.safeParse(req.body);
   if (!parsedPayload.success) {
     res.status(400).json({
@@ -745,15 +739,10 @@ app.get("*", (_req, res) => {
   });
 });
 
-// Global error handler middleware (must be last, before export)
-app.use((err: Error, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error("Unhandled error:", err);
-  res.status(500).json({
-    error: "Internal server error",
-    message: err.message || "An unexpected error occurred",
-    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
-  });
-});
+// Global error handler (must come after every route): client errors keep
+// their 4xx status, anything else is a 500 that never carries the message
+// outside development (middleware/errorHandler.ts)
+app.use(apiErrorHandler);
 
 // 404 handler for undefined routes
 app.use((req: express.Request, res: express.Response) => {
