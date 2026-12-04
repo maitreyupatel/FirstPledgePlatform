@@ -6,7 +6,7 @@
  */
 
 import { Router, Request, Response } from "express";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { secretsMatch } from "../utils/secretsMatch";
 import { OpenFoodFactsService } from "../services/openFoodFactsService";
 import { AIVettingService } from "../services/aiVettingService";
 import { SupabaseStorage } from "../storage/supabaseStorage";
@@ -23,16 +23,7 @@ function offSourceToProductType(source: "food" | "beauty"): ProductType {
   return source === "food" ? "food" : "cosmetic";
 }
 
-/**
- * Constant-time string comparison. Hashing both sides first equalizes length,
- * so neither length nor content leaks through response timing.
- */
-function secretsMatch(provided: string, expected: string): boolean {
-  const providedHash = createHash("sha256").update(provided).digest();
-  const expectedHash = createHash("sha256").update(expected).digest();
-  return timingSafeEqual(providedHash, expectedHash);
-}
-
+// The CRON_SECRET comparison is constant-time: utils/secretsMatch.ts
 export function verifyCronSecret(req: Request, res: Response): boolean {
   const secret = process.env.CRON_SECRET;
   if (!secret) {

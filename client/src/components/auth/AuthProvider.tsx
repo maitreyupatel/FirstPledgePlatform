@@ -9,7 +9,6 @@ interface AuthContextType {
   role: string | null;
   roleLoading: boolean;
   signIn: (email: string, password: string) => Promise<{ error: any }>;
-  signUp: (email: string, password: string) => Promise<{ error: any }>;
   signOut: () => Promise<void>;
   resetPassword: (email: string) => Promise<{ error: any }>;
 }
@@ -103,13 +102,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return { error };
   };
 
-  const signUp = async (email: string, password: string) => {
-    const { error } = await supabase.auth.signUp({
-      email,
-      password,
-    });
-    return { error };
-  };
+  // No self-registration: admin accounts are created server-side
+  // (npm run create:admin). The real control is the Supabase project
+  // setting that disables new sign-ups; this context just never offers one.
 
   const signOut = async () => {
     await supabase.auth.signOut();
@@ -134,7 +129,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         role,
         roleLoading,
         signIn,
-        signUp,
         signOut,
         resetPassword,
       }}

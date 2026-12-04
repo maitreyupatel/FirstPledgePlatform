@@ -8,23 +8,39 @@ dotenv.config();
 
 import { Request, Response, NextFunction } from 'express';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { secretsMatch } from '../utils/secretsMatch';
 
-/**
- * Constant-time secret comparison (backlog E4.12). Hashing both sides first
- * gives equal-length buffers, so neither the content nor the length of the
- * admin key leaks through response timing.
- */
-export function secretsMatch(provided: string, expected: string): boolean {
-  const a = createHash('sha256').update(provided).digest();
-  const b = createHash('sha256').update(expected).digest();
-  return timingSafeEqual(a, b);
-}
+// Constant-time comparison (backlog E4.12), shared with routes/cron.ts;
+// re-exported because callers and tests import it from here.
+export { secretsMatch };
 
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseAnonKey = process.env.SUPABASE_ANON_KEY;
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const ADMIN_API_KEY = process.env.ADMIN_API_KEY;
+
+/** Shorter keys are refused outright (2026-12): 32 random base64url chars is about 192 bits. */
+export const MIN_ADMIN_API_KEY_LENGTH = 32;
+
+export function usableAdminApiKey(raw: string | undefined): string | undefined {
+  const key = (raw ?? "").trim();
+  return key.length >= MIN_ADMIN_API_KEY_LENGTH ? key : undefined;
+}
+
+const RAW_ADMIN_API_KEY = process.env.ADMIN_API_KEY;
+const ADMIN_API_KEY = usableAdminApiKey(RAW_ADMIN_API_KEY);
+if (RAW_ADMIN_API_KEY && RAW_ADMIN_API_KEY.trim() !== "" && !ADMIN_API_KEY) {
+  // Length only, never the key.
+  console.warn(
+    `ADMIN_API_KEY ignored: ${RAW_ADMIN_API_KEY.trim().length} characters, minimum is ${MIN_ADMIN_API_KEY_LENGTH}. ` +
+      "API-key admin access stays disabled until the key is replaced.",
+  );
+}
+
+/** Supabase access tokens are JWTs (three base64url segments); nothing else is sent to Supabase Auth. */
+const JWT_SHAPE = new RegExp("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*$");
+export function looksLikeJwt(token: string): boolean {
+  return token.length < 8192 && JWT_SHAPE.test(token);
+}
 
 // Create Supabase client for auth verification
 // IMPORTANT: Must use anon key for JWT verification, NOT service role key
@@ -51,7 +67,9 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   // Check if we have proper auth configuration
   // For JWT verification, we need anon key. Service role key is only for fallback API key auth.
   const hasProperAuthConfig = !!(supabaseAnonKey && supabaseUrl);
-  const hasApiKeyFallback = !!(ADMIN_API_KEY || supabaseServiceRoleKey);
+  // Keyed on the RAW admin key being present: a key too short to be usable
+  // must still keep this bypass closed.
+  const hasApiKeyFallback = !!((RAW_ADMIN_API_KEY && RAW_ADMIN_API_KEY.trim()) || supabaseServiceRoleKey);
   
   if (isDevelopment && !hasProperAuthConfig && !hasApiKeyFallback) {
     console.warn("⚠️  Development mode: Admin routes are unprotected (no auth keys configured)");
@@ -86,18 +104,19 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     console.log(`   Token length: ${token?.length || 0}`);
   }
 
-  // Try Supabase JWT verification first
-  if (supabaseClient) {
+  // Try Supabase JWT verification first. Only JWT-shaped tokens are sent to
+  // Supabase Auth: anything else (the admin API key) never leaves the server.
+  if (supabaseClient && looksLikeJwt(token)) {
     try {
       console.log("   Attempting Supabase JWT verification...");
       const { data: { user }, error } = await supabaseClient.auth.getUser(token);
-      
+
       if (error) {
         console.error(`   ❌ Supabase JWT verification failed: ${error.message}`);
         console.error(`   Error code: ${error.status}`);
         // Fall through to API key check
       } else if (user) {
-        console.log(`   ✅ Supabase user found: ${user.email} (${user.id})`);
+        console.log(`   ✅ Supabase user found: ${user.id}`);
         // Check user role from user_profiles table
         try {
           const adminClient = getSupabaseAdminClient();
@@ -156,7 +175,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       // Fall through to API key check
       console.error("   ❌ Supabase auth exception:", error?.message);
     }
-  } else {
+  } else if (!supabaseClient) {
     console.log("   ⚠️  Supabase client not available");
   }
 
@@ -215,8 +234,8 @@ export async function optionalAuth(req: Request, res: Response, next: NextFuncti
     ? authHeader.substring(7) 
     : authHeader;
 
-  // Try Supabase JWT verification
-  if (supabaseClient) {
+  // Try Supabase JWT verification (JWT-shaped tokens only, as in requireAuth)
+  if (supabaseClient && looksLikeJwt(token)) {
     try {
       const { data: { user }, error } = await supabaseClient.auth.getUser(token);
       if (!error && user) {
