@@ -5,6 +5,7 @@
 
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
+import { keyKind, supabaseServerKey } from "../../shared/supabaseKeys";
 
 // Load environment variables FIRST
 dotenv.config();
@@ -12,10 +13,10 @@ dotenv.config();
 // Create Supabase admin client directly (bypassing middleware to avoid module load issues)
 function getSupabaseAdminClient() {
   const supabaseUrl = process.env.SUPABASE_URL;
-  const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  
+  const supabaseServiceRoleKey = supabaseServerKey();
+
   if (!supabaseUrl || !supabaseServiceRoleKey) {
-    throw new Error("Supabase URL and Service Role Key must be set in environment variables");
+    throw new Error("SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be set");
   }
   
   return createClient(supabaseUrl, supabaseServiceRoleKey, {
@@ -88,12 +89,13 @@ async function verifySetup() {
 
   // Check 4: Environment variables
   console.log("\n4️⃣  Checking environment variables...");
-  const requiredEnvVars = {
+  const requiredEnvVars: Record<string, string | undefined> = {
     SUPABASE_URL: process.env.SUPABASE_URL,
-    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    "SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY)": supabaseServerKey(),
     USE_SUPABASE_STORAGE: process.env.USE_SUPABASE_STORAGE,
     VITE_SUPABASE_URL: process.env.VITE_SUPABASE_URL,
-    VITE_SUPABASE_ANON_KEY: process.env.VITE_SUPABASE_ANON_KEY,
+    "VITE_SUPABASE_PUBLISHABLE_KEY (or legacy VITE_SUPABASE_ANON_KEY)":
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_ANON_KEY,
   };
 
   for (const [key, value] of Object.entries(requiredEnvVars)) {
@@ -101,10 +103,9 @@ async function verifySetup() {
       console.error(`   ❌ ${key} is not set`);
       allChecksPassed = false;
     } else {
-      // Never expose API keys in logs - only show that they're set
+      // Never print an API key or its length: its kind only (shared/supabaseKeys.ts)
       if (key.includes("KEY")) {
-        const maskedValue = "*".repeat(Math.min(value.length, 20)) + "...";
-        console.log(`   ✅ ${key} = ${maskedValue} (length: ${value.length})`);
+        console.log(`   ✅ ${key}: ${keyKind(value)}`);
       } else {
         console.log(`   ✅ ${key} = ${value}`);
       }
@@ -123,7 +124,7 @@ async function verifySetup() {
     console.log("❌ Some checks failed. Please review the errors above.");
     console.log("\nCommon fixes:");
     console.log("   - Run migrations: Copy SQL from supabase/migrations/ to Supabase SQL Editor");
-    console.log("   - Create admin: npm run create:admin admin@example.com 'password'");
+    console.log("   - Create admin: npm run create:admin -- <email> (password from NEW_ADMIN_PASSWORD)");
     console.log("   - Migrate data: npm run migrate:supabase");
     console.log("   - Set env vars: Check SUPABASE_SETUP_GUIDE.md");
   }
