@@ -15,6 +15,7 @@ import {
   VetIngredientsRequest,
   SafetyStatus,
 } from "../shared/types";
+import { describeSupabaseKeys, keyKind, supabaseServerKey } from "../shared/supabaseKeys";
 import { SupabaseStorage } from "./storage/supabaseStorage";
 import { buildSourceUrl as buildEwgSourceUrl } from "./utils/ewgUrlBuilder";
 import { AIVettingService } from "./services/aiVettingService";
@@ -146,10 +147,10 @@ function getStorage(): SupabaseStorage {
   try {
     console.log("Initializing Supabase storage...");
     console.log("SUPABASE_URL:", process.env.SUPABASE_URL ? "✅ Set" : "❌ Missing");
-    console.log("SUPABASE_SERVICE_ROLE_KEY:", process.env.SUPABASE_SERVICE_ROLE_KEY ? "✅ Set (length: " + process.env.SUPABASE_SERVICE_ROLE_KEY.length + ")" : "❌ Missing");
-    
-    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
-      const error = new Error("Missing required Supabase environment variables. Check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.");
+    const serverKey = supabaseServerKey();
+
+    if (!process.env.SUPABASE_URL || !serverKey) {
+      const error = new Error("Missing required Supabase environment variables. Check SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY).");
       storageInitError = error;
       throw error;
     }
@@ -253,7 +254,7 @@ app.get("/api/debug/storage", (_req, res, next) => {
 }, (_req2, res) => {
   // This endpoint should never throw - it's for diagnostics
   const hasUrl = !!process.env.SUPABASE_URL;
-  const hasKey = !!process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const hasKey = !!supabaseServerKey();
   const storageReady = !!storage;
   const hasInitError = !!storageInitError;
   
@@ -281,8 +282,6 @@ app.get("/api/debug/storage", (_req, res, next) => {
     environment: {
       hasSupabaseUrl: hasUrl,
       hasServiceRoleKey: hasKey,
-      supabaseUrlLength: process.env.SUPABASE_URL?.length || 0,
-      serviceRoleKeyLength: process.env.SUPABASE_SERVICE_ROLE_KEY?.length || 0,
       nodeEnv: process.env.NODE_ENV || "not set",
       vercel: process.env.VERCEL || "not set"
     }
@@ -767,6 +766,19 @@ app.use((req: express.Request, res: express.Response) => {
 
 // Export app for Vercel serverless function
 export default app;
+
+// Once per cold start: key kinds and source names only, never a value or a
+// length (shared/supabaseKeys.ts).
+if (!process.env.VITEST) {
+  console.log(describeSupabaseKeys() + "; node=" + process.version);
+  const serverKeyKind = keyKind(supabaseServerKey());
+  if (serverKeyKind === "publishable" || serverKeyKind === "legacy-anon") {
+    console.error(
+      "❌ The Supabase server key is a PUBLIC key: RLS hides every row from the server. " +
+        "Set SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) to a server key.",
+    );
+  }
+}
 
 // Only listen on port when running locally (not in Vercel environment)
 if (process.env.VERCEL !== "1") {

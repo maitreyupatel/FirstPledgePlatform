@@ -85,6 +85,7 @@ describe("GET /api/products — edge caching (post-merge review 2026-09-26)", ()
     process.env.SUPABASE_URL = "https://example.supabase.co";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "service-key";
     process.env.SUPABASE_ANON_KEY = ""; // offline: no JWT verification attempt
+    process.env.SUPABASE_PUBLISHABLE_KEY = ""; // the new name wins over the legacy one
     process.env.ADMIN_API_KEY = "";
     vi.resetModules();
     return (await import("../../server/index.js")).default;

@@ -17,6 +17,7 @@ import { ingestOutcome, ingestTriggerOf, type IngestJob } from "../services/inge
 import { evaluatePublishGate, ingredientInputsFromAnalyses } from "../services/publishGate";
 import { analysisCacheKey } from "../utils/cacheKey";
 import { genericDeclarationVerdict } from "../services/genericDeclarations";
+import { supabaseServerKey } from "../../shared/supabaseKeys";
 import type { ProductType } from "@shared/types";
 
 function offSourceToProductType(source: "food" | "beauty"): ProductType {
@@ -326,7 +327,7 @@ export function buildCronRouter(
     }
 
     const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const supabaseKey = supabaseServerKey();
     if (!supabaseUrl || !supabaseKey) {
       res.status(503).json({ error: "Supabase not configured" });
       return;

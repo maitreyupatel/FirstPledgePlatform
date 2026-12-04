@@ -17,6 +17,7 @@
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
 import { assertWriteTargetConfirmed } from "./lib/remoteGuard";
+import { supabaseServerKey } from "../../shared/supabaseKeys";
 
 // Load environment variables FIRST before importing anything that uses them
 const { parsed: dotenvParsed } = dotenv.config();
@@ -29,10 +30,10 @@ function getSupabaseAdminClient() {
   assertWriteTargetConfirmed({ script: "create:admin", env: process.env, dotenvParsed });
 
   const supabaseUrl = process.env.SUPABASE_URL;
-  const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  
+  const supabaseServiceRoleKey = supabaseServerKey();
+
   if (!supabaseUrl || !supabaseServiceRoleKey) {
-    throw new Error("Supabase URL and Service Role Key must be set in environment variables");
+    throw new Error("SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be set");
   }
   
   return createClient(supabaseUrl, supabaseServiceRoleKey, {

@@ -10,14 +10,17 @@ if (!process.env.VITEST) dotenv.config();
 import { Request, Response, NextFunction } from 'express';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { secretsMatch } from '../utils/secretsMatch';
+import { supabasePublicKey, supabaseServerKey } from '../../shared/supabaseKeys';
 
 // Constant-time comparison (backlog E4.12), shared with routes/cron.ts;
 // re-exported because callers and tests import it from here.
 export { secretsMatch };
 
 const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseAnonKey = process.env.SUPABASE_ANON_KEY;
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+// New key names win, the legacy ones are the fallback (shared/supabaseKeys.ts):
+// SUPABASE_PUBLISHABLE_KEY or SUPABASE_ANON_KEY; SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY.
+const supabaseAnonKey = supabasePublicKey();
+const supabaseServiceRoleKey = supabaseServerKey();
 
 /** Shorter keys are refused outright (2026-12): 32 random base64url chars is about 192 bits. */
 export const MIN_ADMIN_API_KEY_LENGTH = 32;
@@ -44,17 +47,18 @@ export function looksLikeJwt(token: string): boolean {
 }
 
 // Create Supabase client for auth verification
-// IMPORTANT: Must use anon key for JWT verification, NOT service role key
-// Service role key bypasses RLS and should only be used for admin operations
-// JWTs are signed with the anon key, so they must be verified with the anon key
+// IMPORTANT: Use the public (publishable or legacy anon) key here, NOT a
+// server key: the secret / service-role key bypasses RLS and is only for admin
+// operations. The public key identifies the project; getUser() asks Supabase
+// Auth to verify the user's token.
 const supabaseClient = supabaseUrl && supabaseAnonKey
   ? createClient(supabaseUrl, supabaseAnonKey)
   : null;
 
 if (!supabaseAnonKey) {
-  console.error("❌ SUPABASE_ANON_KEY is required for JWT verification!");
+  console.error("❌ SUPABASE_PUBLISHABLE_KEY (or legacy SUPABASE_ANON_KEY) is required for JWT verification!");
   console.error("   Please add it to your .env file.");
-  console.error("   Find it in Supabase Dashboard > Settings > API > anon/public key");
+  console.error("   Find it in Supabase Dashboard > Project Settings > API Keys (publishable key)");
   console.error("   Without it, authentication will fail in production.");
 }
 
@@ -80,7 +84,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   
   // Warn if anon key is missing (will cause JWT verification to fail)
   if (!supabaseAnonKey && supabaseClient === null) {
-    console.error("❌ Cannot verify JWT tokens: SUPABASE_ANON_KEY is missing!");
+    console.error("❌ Cannot verify JWT tokens: SUPABASE_PUBLISHABLE_KEY (or legacy SUPABASE_ANON_KEY) is missing!");
     console.error("   JWT authentication will fail. Only API key fallback will work.");
   }
   
@@ -288,7 +292,7 @@ let adminClient: SupabaseClient | null = null;
  */
 export function getSupabaseClient() {
   if (!supabaseUrl || !supabaseAnonKey) {
-    throw new Error("Supabase URL and Anon Key must be set in environment variables");
+    throw new Error("SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY (or legacy SUPABASE_ANON_KEY) must be set");
   }
   if (!anonClient) {
     anonClient = createClient(supabaseUrl, supabaseAnonKey);
@@ -302,7 +306,7 @@ export function getSupabaseClient() {
  */
 export function getSupabaseAdminClient() {
   if (!supabaseUrl || !supabaseServiceRoleKey) {
-    throw new Error("Supabase URL and Service Role Key must be set in environment variables");
+    throw new Error("SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be set");
   }
   if (!adminClient) {
     adminClient = createClient(supabaseUrl, supabaseServiceRoleKey, {

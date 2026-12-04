@@ -147,7 +147,9 @@ beforeAll(async () => {
   process.env.SUPABASE_URL = "https://example.supabase.co";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "service-key";
   process.env.ADMIN_API_KEY = TEST_ADMIN_API_KEY;
-  delete process.env.SUPABASE_ANON_KEY; // force API-key auth path
+  // Force the API-key auth path: no public key under either name
+  process.env.SUPABASE_ANON_KEY = "";
+  process.env.SUPABASE_PUBLISHABLE_KEY = "";
 
   vi.resetModules();
   ({ default: app } = await import("../../server/index.js"));

@@ -13,6 +13,7 @@
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
 import { assertWriteTargetConfirmed } from "./lib/remoteGuard";
+import { supabaseServerKey } from "../../shared/supabaseKeys";
 
 const { parsed: dotenvParsed } = dotenv.config();
 
@@ -36,10 +37,10 @@ if (promote) {
 }
 
 const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const supabaseServiceRoleKey = supabaseServerKey();
 
 if (!supabaseUrl || !supabaseServiceRoleKey) {
-  console.error("❌ SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set");
+  console.error("❌ SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be set");
   process.exit(1);
 }
 

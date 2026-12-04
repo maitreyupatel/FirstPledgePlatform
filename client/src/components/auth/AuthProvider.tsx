@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import { User, Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
+import { isSupabaseConfigured } from "@/lib/supabaseConfig";
 
 interface AuthContextType {
   user: User | null;
@@ -22,11 +23,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<{ userId: string; role: string | null } | null>(null);
 
   useEffect(() => {
-    const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-    const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
-
     // Skip auth initialization if Supabase is not configured
-    if (!supabaseUrl || !supabaseAnonKey) {
+    if (!isSupabaseConfigured) {
       setLoading(false);
       setUser(null);
       setSession(null);
