@@ -12,6 +12,7 @@ import { parseAdditiveCode } from "../utils/additiveCode";
 import { analysisCacheKey } from "../utils/cacheKey";
 import { looksGarbledIngredientName } from "../utils/ingredientParser";
 import { genericDeclarationVerdict } from "./genericDeclarations";
+import { supabaseServerKey } from "../../shared/supabaseKeys";
 
 export interface IngredientAnalysis {
   name: string;
@@ -106,7 +107,7 @@ export class AIVettingService {
     if (useAnalysisStorage) {
       try {
         const supabaseUrl = process.env.SUPABASE_URL;
-        const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+        const supabaseServiceRoleKey = supabaseServerKey();
 
         if (!supabaseUrl || !supabaseServiceRoleKey) {
           console.warn("⚠️  Ingredient analysis storage disabled: Supabase credentials not configured");

@@ -6,20 +6,25 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 
-// Load environment variables
-dotenv.config();
+// Load .env for local runs, never under Vitest: the developer .env points at
+// PRODUCTION, and dotenv fills every key a test deleted or left unset.
+if (!process.env.VITEST) dotenv.config();
 
 import {
   VetIngredientResult,
   VetIngredientsRequest,
   SafetyStatus,
 } from "../shared/types";
+import { describeSupabaseKeys, keyKind, supabaseServerKey } from "../shared/supabaseKeys";
 import { SupabaseStorage } from "./storage/supabaseStorage";
 import { buildSourceUrl as buildEwgSourceUrl } from "./utils/ewgUrlBuilder";
 import { AIVettingService } from "./services/aiVettingService";
 import { CitationService } from "./services/citationService";
 import { FSSAI_LABELLING_URL } from "./services/genericDeclarations";
 import { requireAuth, optionalAuth } from "./middleware/auth";
+import { jsonProduct, jsonText } from "./middleware/jsonBody";
+import { apiErrorHandler } from "./middleware/errorHandler";
+import { apiLimiter, cronLimiter } from "./middleware/rateLimit";
 import { buildCronRouter } from "./routes/cron";
 import { buildAdminReingestRouter } from "./routes/adminReingest";
 import { summarizeIngestRun } from "./services/ingestTelemetry";
@@ -111,6 +116,8 @@ try {
 }
 
 const app = express();
+// No framework fingerprint in responses (2026-12 hardening)
+app.disable("x-powered-by");
 
 // Behind Vercel's proxy the client IP arrives in X-Forwarded-For. Without
 // trust proxy, express-rate-limit keys every request on the proxy IP —
@@ -141,10 +148,10 @@ function getStorage(): SupabaseStorage {
   try {
     console.log("Initializing Supabase storage...");
     console.log("SUPABASE_URL:", process.env.SUPABASE_URL ? "✅ Set" : "❌ Missing");
-    console.log("SUPABASE_SERVICE_ROLE_KEY:", process.env.SUPABASE_SERVICE_ROLE_KEY ? "✅ Set (length: " + process.env.SUPABASE_SERVICE_ROLE_KEY.length + ")" : "❌ Missing");
-    
-    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
-      const error = new Error("Missing required Supabase environment variables. Check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.");
+    const serverKey = supabaseServerKey();
+
+    if (!process.env.SUPABASE_URL || !serverKey) {
+      const error = new Error("Missing required Supabase environment variables. Check SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY).");
       storageInitError = error;
       throw error;
     }
@@ -181,7 +188,16 @@ app.use(
     credentials: true,
   }),
 );
-app.use(express.json());
+// No app-wide JSON parser: one ran before routing and before auth, so a
+// single anonymous request could crash the process (GHSA-27r3-jxmh-p828).
+// Routes that read req.body parse it themselves, after requireAuth
+// (middleware/jsonBody.ts).
+
+// Rate limits, per client IP (middleware/rateLimit.ts). After cors, so CORS
+// preflights are answered before any limiter. /api/health is exempt; cron
+// has its own, much lower limit.
+app.use("/api/cron", cronLimiter);
+app.use("/api", apiLimiter);
 
 app.get("/api/health", async (_req, res) => {
   // Catalog freshness rides along so external monitors can detect a silent
@@ -248,7 +264,7 @@ app.get("/api/debug/storage", (_req, res, next) => {
 }, (_req2, res) => {
   // This endpoint should never throw - it's for diagnostics
   const hasUrl = !!process.env.SUPABASE_URL;
-  const hasKey = !!process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const hasKey = !!supabaseServerKey();
   const storageReady = !!storage;
   const hasInitError = !!storageInitError;
   
@@ -276,8 +292,6 @@ app.get("/api/debug/storage", (_req, res, next) => {
     environment: {
       hasSupabaseUrl: hasUrl,
       hasServiceRoleKey: hasKey,
-      supabaseUrlLength: process.env.SUPABASE_URL?.length || 0,
-      serviceRoleKeyLength: process.env.SUPABASE_SERVICE_ROLE_KEY?.length || 0,
       nodeEnv: process.env.NODE_ENV || "not set",
       vercel: process.env.VERCEL || "not set"
     }
@@ -319,29 +333,14 @@ app.get("/api/products", optionalAuth, async (req, res) => {
     res.json(products);
   } catch (error) {
     console.error("Error in /api/products:", error);
-    const errorDetails = error instanceof Error ? {
-      message: error.message,
-      name: error.name,
-      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
-    } : { message: String(error) };
-    
-    // Check if it's a storage initialization error
-    if (error instanceof Error && error.message.includes("Supabase")) {
-      res.status(500).json({ 
-        error: "Database connection failed",
-        message: "Unable to connect to Supabase. Please check environment variables.",
-        details: {
-          hasSupabaseUrl: !!process.env.SUPABASE_URL,
-          hasServiceRoleKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
-          errorMessage: error.message
-        }
-      });
-    } else {
-      res.status(500).json({ 
-        error: "Failed to list products",
-        details: errorDetails
-      });
-    }
+    // Public endpoint: the error text (configuration names, storage messages)
+    // is for the server log and local development only.
+    res.status(500).json({
+      error: "Failed to list products",
+      ...(process.env.NODE_ENV === "development"
+        ? { details: error instanceof Error ? error.message : String(error) }
+        : {}),
+    });
   }
 });
 
@@ -361,15 +360,17 @@ app.get("/api/products/:id", optionalAuth, async (req, res) => {
     res.json(product);
   } catch (error) {
     console.error("Error fetching product:", error);
-    res.status(500).json({ 
+    res.status(500).json({
       error: "Failed to fetch product",
-      details: error instanceof Error ? error.message : String(error)
+      ...(process.env.NODE_ENV === "development"
+        ? { details: error instanceof Error ? error.message : String(error) }
+        : {}),
     });
   }
 });
 
 // Admin routes (auth required)
-app.post("/api/products", requireAuth, async (req, res) => {
+app.post("/api/products", requireAuth, jsonProduct, async (req, res) => {
   const parsed = productCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -393,7 +394,7 @@ app.post("/api/products", requireAuth, async (req, res) => {
   }
 });
 
-app.patch("/api/products/:id", requireAuth, async (req, res) => {
+app.patch("/api/products/:id", requireAuth, jsonProduct, async (req, res) => {
   const parsed = productUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -479,6 +480,18 @@ app.post("/api/products/:id/merge", requireAuth, async (req, res) => {
   }
 });
 
+// AI-spend budget: vet-ingredients and the single-ingredient refresh share
+// it. Mounted after requireAuth, so it is keyed per admin identity, not per
+// network (the general per-IP /api limit applies as well).
+const vetIngredientsLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  keyGenerator: (req) => "user:" + String((req as any).user?.id ?? "unknown"),
+  message: { error: "Too many requests. Please wait a minute before trying again." },
+});
+
 // Admin API for ingredient analysis management
 app.get("/api/admin/ingredient-analyses/:name", requireAuth, async (req, res) => {
   try {
@@ -506,7 +519,7 @@ app.get("/api/admin/ingredient-analyses/:name", requireAuth, async (req, res) =>
   }
 });
 
-app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, async (req, res) => {
+app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, vetIngredientsLimiter, async (req, res) => {
   try {
     if (!aiVettingService) {
       return res.status(503).json({ error: "AI Vetting Service not available" });
@@ -563,17 +576,9 @@ app.get("/api/admin/ingredient-analyses", requireAuth, async (req, res) => {
   }
 });
 
-const vetIngredientsLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many requests. Please wait a minute before trying again." },
-});
-
 // Admin-only (CLAUDE.md contract): vetting triggers AI/search spend and writes
 // to the shared analysis cache — not something anonymous callers may drive.
-app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, async (req, res) => {
+app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, jsonText, async (req, res) => {
   const parsedPayload = vetIngredientsSchema.safeParse(req.body);
   if (!parsedPayload.success) {
     res.status(400).json({
@@ -755,15 +760,10 @@ app.get("*", (_req, res) => {
   });
 });
 
-// Global error handler middleware (must be last, before export)
-app.use((err: Error, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error("Unhandled error:", err);
-  res.status(500).json({
-    error: "Internal server error",
-    message: err.message || "An unexpected error occurred",
-    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
-  });
-});
+// Global error handler (must come after every route): client errors keep
+// their 4xx status, anything else is a 500 that never carries the message
+// outside development (middleware/errorHandler.ts)
+app.use(apiErrorHandler);
 
 // 404 handler for undefined routes
 app.use((req: express.Request, res: express.Response) => {
@@ -776,6 +776,19 @@ app.use((req: express.Request, res: express.Response) => {
 
 // Export app for Vercel serverless function
 export default app;
+
+// Once per cold start: key kinds and source names only, never a value or a
+// length (shared/supabaseKeys.ts).
+if (!process.env.VITEST) {
+  console.log(describeSupabaseKeys() + "; node=" + process.version);
+  const serverKeyKind = keyKind(supabaseServerKey());
+  if (serverKeyKind === "publishable" || serverKeyKind === "legacy-anon") {
+    console.error(
+      "❌ The Supabase server key is a PUBLIC key: RLS hides every row from the server. " +
+        "Set SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) to a server key.",
+    );
+  }
+}
 
 // Only listen on port when running locally (not in Vercel environment)
 if (process.env.VERCEL !== "1") {

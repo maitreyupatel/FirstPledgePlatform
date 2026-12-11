@@ -6,14 +6,20 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { TEST_ADMIN_API_KEY } from "../fixtures/adminKey";
 
 const ENV_KEYS = [
   "SUPABASE_URL",
   "SUPABASE_ANON_KEY",
+  "SUPABASE_PUBLISHABLE_KEY",
   "SUPABASE_SERVICE_ROLE_KEY",
+  "SUPABASE_SECRET_KEY",
   "ADMIN_API_KEY",
   "NODE_ENV",
 ] as const;
+
+/** Same length as the key, one character different */
+const NEAR_MISS_KEY = TEST_ADMIN_API_KEY.slice(0, -1) + "y";
 
 let savedEnv: Record<string, string | undefined>;
 
@@ -46,8 +52,10 @@ beforeEach(() => {
   // pre-existing keys to dotenv, so .env values do not override them.
   process.env.SUPABASE_URL = "";
   process.env.SUPABASE_ANON_KEY = "";
+  process.env.SUPABASE_PUBLISHABLE_KEY = "";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "";
-  process.env.ADMIN_API_KEY = "test-admin-key";
+  process.env.SUPABASE_SECRET_KEY = "";
+  process.env.ADMIN_API_KEY = TEST_ADMIN_API_KEY;
 });
 
 afterEach(() => {
@@ -93,7 +101,7 @@ describe("requireAuth — 403 response shape", () => {
     process.env.NODE_ENV = "production";
     const requireAuth = await importFreshRequireAuth();
 
-    const req: any = { headers: { authorization: "Bearer test-admin-key" } };
+    const req: any = { headers: { authorization: `Bearer ${TEST_ADMIN_API_KEY}` } };
     const { res, out } = makeRes();
     let nextCalled = false;
     await requireAuth(req, res, () => {
@@ -139,8 +147,8 @@ describe("admin re-ingest is behind the real auth middleware", () => {
     const { buildAdminReingestRouter } = await import("../../server/routes/adminReingest.js");
     const storage = { getById: vi.fn(), update: vi.fn() };
     const ai = { analyzeIngredients: vi.fn() };
+    // No app-wide parser, as in server/index.ts: the router parses after auth
     const app = express();
-    app.use(express.json());
     app.use("/api/admin", buildAdminReingestRouter(ai as any, () => storage as any));
 
     const res = await request(app).post("/api/admin/products/p1/reingest").send({ ingredientsText: "Sugar, Salt", apply: true });
@@ -170,9 +178,9 @@ describe("optionalAuth — admin key compared in constant time too", () => {
       await optionalAuth(req, {} as any, () => {});
       return req.user?.role;
     };
-    expect(await run("test-admin-key")).toBe("admin");
+    expect(await run(TEST_ADMIN_API_KEY)).toBe("admin");
     expect(await run("x")).toBeUndefined();
-    expect(await run("test-admin-kez")).toBeUndefined();
+    expect(await run(NEAR_MISS_KEY)).toBeUndefined();
   });
 });
 
