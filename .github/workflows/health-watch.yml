@@ -1,84 +1,134 @@
 name: Production health watch
 
-# Daily check of the public health endpoint. Fails the run — which emails the
-# repo owner — when the API is down, when the ingest cron did not run today,
-# or when it runs but has produced no product of ANY status for 72h. This
-# replaces session-bound watchers that silently expired; a dry spell in Aug
-# 2026 went unnoticed for 3 days that way.
+# Daily check of the public health endpoint. Each failing check is listed in
+# ONE open issue labelled `health-watch` (opened on the first failure,
+# commented on while it lasts, closed when production is healthy again), and
+# the run fails, which emails the user the scheduled-run notifications go to.
 #
-# Sept 2026: this watch keyed on the newest PUBLISHED product, so draft-only
-# days (the publish gates holding doubtful products — a healthy outcome)
-# failed it 5 times, while the one day nothing ran (Sep 21) was not singled
-# out. It now reads the cron's own run log (ingest_runs via .ingest).
-
-# GitHub runs scheduled workflows late — in practice 3–6h after 10:43 — so
-# every check below is written to hold whenever in the day it fires.
+# Why the issue: the watch failed on 10-05, 10-17, 10-21 and 11-19 (2026) and
+# nobody noticed the emails. Why the keepalive job: GitHub disabled this
+# workflow on 2026-11-25 after 60 days without repository activity.
+#
+# Fail vs warn (codes come from /api/health `reasons`/`warnings` and from the
+# field checks in .github/scripts/health-watch.mjs):
+#   FAIL: api_unreachable, bad_response, missing_reasons, catalog_unreadable,
+#         catalog_empty, catalog_stale, run_log_unreadable, no_scheduled_run,
+#         ingest_overdue, ingest_missed_today, simulated_failure, watch_error
+#   WARN: last_run_error, last_run_killed (one bad run is not an outage)
+#
+# GitHub runs scheduled workflows late (6 to 11.5 hours after 10:43 UTC in
+# November 2026), so every check holds whenever in the day it fires.
 
 on:
   schedule:
     - cron: "43 10 * * *" # daily, after the 09:00 UTC ingest cron
   workflow_dispatch:
+    inputs:
+      simulate:
+        description: "Add a simulated failure (tests the issue path; production is not touched)"
+        type: choice
+        options: [none, fail]
+        default: none
+
+permissions: {} # each job asks for exactly what it needs
+
+concurrency:
+  group: health-watch # never two runs racing to open the same issue
+  cancel-in-progress: false
 
 jobs:
   health:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # checkout of .github/scripts
+      issues: write # create the label, open / comment / close the issue
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REPORT_PATH: health-report.md
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
       - name: Check /api/health
+        id: check
+        env:
+          SIMULATE: ${{ inputs.simulate || 'none' }}
+        run: node .github/scripts/health-watch.mjs
+
+      - name: Open, update or close the health-watch issue
+        if: always()
+        env:
+          RESULT: ${{ steps.check.outputs.result || 'fail' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          BODY=$(curl -sS --max-time 30 "https://maitreyupatel-first-pledgeplatform.vercel.app/api/health")
-          echo "health response: $BODY"
-          STATUS=$(echo "$BODY" | jq -r '.status')
-          STALE=$(echo "$BODY" | jq -r '.catalog.stale')
-          LAST=$(echo "$BODY" | jq -r '.catalog.lastCreatedAt')
-          RUN_AT=$(echo "$BODY" | jq -r '.ingest.lastRunAt // empty')
-          RUN_HOURS=$(echo "$BODY" | jq -r '.ingest.hoursSinceLastRun // empty')
-          RUN_OUTCOME=$(echo "$BODY" | jq -r '.ingest.lastOutcome // empty')
-          CATALOG=$(echo "$BODY" | jq -c '.catalog // empty')
-          CATALOG_ERR=$(echo "$BODY" | jq -r '.catalog.error // empty')
-          INGEST_ERR=$(echo "$BODY" | jq -r '.ingest.error // empty')
-          if [ "$STATUS" != "ok" ]; then
-            echo "::error::Health status is '$STATUS' (expected ok)"
-            exit 1
+          [ -s "$REPORT_PATH" ] || printf '**The health watch could not produce a report.** See %s\n' "$RUN_URL" > "$REPORT_PATH"
+          gh label create health-watch --color B60205 \
+            --description "Opened and closed automatically by the production health watch" --force > /dev/null
+          NUM=$(gh issue list --label health-watch --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ "$RESULT" = "fail" ]; then
+            if [ -z "$NUM" ]; then
+              gh issue create --title "Production health watch is failing" --label health-watch \
+                --assignee "$GITHUB_REPOSITORY_OWNER" --body-file "$REPORT_PATH" \
+              || gh issue create --title "Production health watch is failing" --label health-watch \
+                --body-file "$REPORT_PATH"
+            else
+              gh issue comment "$NUM" --body-file "$REPORT_PATH"
+            fi
+          elif [ -n "$NUM" ]; then
+            gh issue comment "$NUM" --body-file "$REPORT_PATH"
+            gh issue close "$NUM" --reason completed
           fi
-          # A failed read must never pass as "no data yet": the API answers
-          # ok while every DB call fails (e.g. a rotated service-role key not
-          # yet updated in the Vercel env).
-          if [ -z "$CATALOG" ] || [ -n "$CATALOG_ERR" ]; then
-            echo "::error::/api/health could not read the catalog — DB unreachable or credentials wrong."
-            exit 1
-          fi
-          if [ -n "$INGEST_ERR" ]; then
-            echo "::error::/api/health could not read the cron run log (ingest_runs)."
-            exit 1
-          fi
-          # Vercel fires the cron within the 09:00 UTC hour and this watch runs
-          # at 10:43, so a last run older than 24.5h means TODAY's run never
-          # happened. (A manual dispatch in the 09:xx hour, before the day's
-          # run, can trip this — re-run after 10:00.) Skipped until the first
-          # recorded run exists.
-          if [ -n "$RUN_HOURS" ] && awk -v h="$RUN_HOURS" 'BEGIN { exit !(h > 24.5) }'; then
-            echo "::error::daily-ingest did not run today: last run $RUN_AT (${RUN_HOURS}h ago). Check the Vercel cron config and logs."
-            exit 1
-          fi
-          # The run log went live with the 2026-09-26 deploy; the first
-          # scheduled run is in the 09:00 UTC hour of 2026-09-27. From 10:00
-          # that day on, "no scheduled run recorded" is a failure (the cron
-          # never fired, its telemetry insert failed, or its user-agent stopped
-          # matching), never "no data yet".
-          if [ -z "$RUN_AT" ] && [ "$(date -u +%Y-%m-%dT%H)" \> "2026-09-27T09" ]; then
-            echo "::error::No scheduled daily-ingest run is recorded in ingest_runs. Check the Vercel cron and the '[ingest_runs] start not recorded' log line."
-            exit 1
-          fi
-          # The cron runs but nothing lands — no product of ANY status (drafts
-          # count: they are the gates working) for 72h.
-          if [ "$STALE" = "true" ]; then
-            echo "::error::Cron runs but no product (published or draft) since $LAST; last run outcome: ${RUN_OUTCOME:-unknown}. See recent_runs in /api/admin/cron-status."
-            exit 1
-          fi
-          # One failed run (e.g. a product abandoned at the time budget) is
-          # not an outage — flag it without failing.
-          if [ "$RUN_OUTCOME" = "error" ] || [ "$RUN_OUTCOME" = "killed" ]; then
-            echo "::warning::Last daily-ingest run ended '$RUN_OUTCOME'. See recent_runs in /api/admin/cron-status."
-          fi
-          echo "Healthy: last run ${RUN_AT:-n/a} (${RUN_OUTCOME:-no run log yet}); last product $LAST"
+
+      - name: Heartbeat for an outside dead man's switch (optional)
+        # Healthchecks.io (free plan) emails when no ping arrives within
+        # period + grace (the watch stopped running: disabled workflow, GitHub
+        # outage) and when a ping ends in /fail (production unhealthy): a
+        # second alert channel that does not depend on GitHub's run emails.
+        if: always()
+        env:
+          PING_URL: ${{ secrets.HEALTHCHECKS_PING_URL }}
+          RESULT: ${{ steps.check.outputs.result || 'fail' }}
+        run: |
+          [ -n "${PING_URL:-}" ] || exit 0
+          case "$RESULT" in ok|warn) URL="$PING_URL" ;; *) URL="$PING_URL/fail" ;; esac
+          curl -fsS -m 10 --retry 3 -o /dev/null "$URL" || echo "::warning::heartbeat ping failed"
+
+      - name: Fail the run when production is unhealthy
+        if: always() && steps.check.outputs.result != 'ok' && steps.check.outputs.result != 'warn'
+        run: |
+          echo "::error::Production health watch failed; see the health-watch issue and the step summary."
+          exit 1
+
+  keepalive:
+    # In a public repository GitHub disables a scheduled workflow after 60 days
+    # without repository activity. It did: health-watch.yml and
+    # secret-scan-full.yml were found disabled_inactivity on 2026-12-04 (last
+    # scheduled runs 2026-11-25 and 2026-11-30). Re-enabling through the REST
+    # API keeps the schedules alive without dummy commits. Both scheduled
+    # workflows run this same job for both files, so if one is disabled for
+    # inactivity the other revives it; a workflow someone disabled on purpose
+    # (disabled_manually) is left alone. A workflow cannot revive itself.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # GET + PUT /repos/{owner}/{repo}/actions/workflows/{id}/enable
+    steps:
+      - name: Keep the scheduled workflows enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for wf in health-watch.yml secret-scan-full.yml; do
+            state=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}" --jq .state)
+            case "$state" in
+              active|disabled_inactivity)
+                gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}/enable"
+                echo "${wf}: ${state} -> active" ;;
+              *)
+                echo "::warning::${wf} is ${state}; left alone (disabled on purpose?)" ;;
+            esac
+          done

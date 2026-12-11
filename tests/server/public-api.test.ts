@@ -60,8 +60,11 @@ describe("GET /api/health", () => {
     const { default: app } = await import("../../server/index.js");
 
     const res = await request(app).get("/api/health");
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe("ok");
+    expect(res.status).toBe(200); // liveness: always 200, even when the reads below fail
+    // The stub has no catalogFreshness/lastIngestRun, so both reads fail and the
+    // verdict is degraded (status "ok" now means the catalog and cron are healthy).
+    expect(res.body.status).toBe("degraded");
+    expect(res.body.reasons).toEqual(["catalog_unreadable", "run_log_unreadable"]);
   });
 });
 
