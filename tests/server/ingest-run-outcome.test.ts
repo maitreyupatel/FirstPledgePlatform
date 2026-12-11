@@ -11,8 +11,10 @@ import {
   dailyRunOutcome,
   buildRunSummary,
   exhaustedSlotLabels,
+  aggregateDiscovery,
   EXHAUSTED_RETRY_DAYS,
   MAX_SKIP_LABELS,
+  type DiscoverySummary,
 } from "../../server/services/ingestTelemetry";
 import type { DiscoveryRecord } from "../../server/services/offHttp";
 
@@ -146,5 +148,30 @@ describe("exhaustedSlotLabels", () => {
   });
   it("runs without discovery detail (older runs, queue-only runs) change nothing", () => {
     expect(exhaustedSlotLabels([{ startedAt: new Date(NOW - 86_400_000).toISOString(), discovery: null }], NOW)).toEqual([]);
+  });
+});
+
+describe("aggregateDiscovery", () => {
+  it("sums searches, failures, statuses and failure reasons over runs with discovery", () => {
+    const a: DiscoverySummary = summarizeDiscovery([
+      auth,
+      req(503, "throttled", "anon_search_wall"),
+      req(200, "ok", "results", "food:en:snacks:p1"),
+      slot("food:en:x:p1", "throttled", 0, "anon_search_wall"),
+      slot("food:en:snacks:p1", "ok", 1, "results", "sal"),
+    ]);
+    const agg = aggregateDiscovery([{ discovery: a }, { discovery: null }]);
+    expect(agg).toMatchObject({ runs: 2, runsWithDiscovery: 1, searches: 2, failedSlots: 1, searchFailedRuns: 1, throttledRuns: 1, fallbackRuns: 1 });
+    expect(agg.statuses).toEqual({ "503": 1, "200": 1 });
+    expect(agg.failReasons).toEqual({ anon_search_wall: 1 });
+  });
+  it("no runs and queue-only runs aggregate to zeros", () => {
+    const zero = { runs: 0, runsWithDiscovery: 0, searches: 0, failedSlots: 0, searchFailedRuns: 0, throttledRuns: 0, fallbackRuns: 0, statuses: {}, failReasons: {} };
+    expect(aggregateDiscovery([])).toEqual(zero);
+    expect(aggregateDiscovery([{ discovery: null }, { discovery: null }])).toEqual({ ...zero, runs: 2 });
+  });
+  it("a healthy day adds searches and counts no failure", () => {
+    const ok = summarizeDiscovery([auth, req(200, "ok", "results"), slot("food:en:snacks:p1", "ok", 2)]);
+    expect(aggregateDiscovery([{ discovery: ok }])).toMatchObject({ runsWithDiscovery: 1, searches: 1, failedSlots: 0, searchFailedRuns: 0, throttledRuns: 0, fallbackRuns: 0, statuses: { "200": 1 }, failReasons: {} });
   });
 });

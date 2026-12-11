@@ -284,3 +284,49 @@ export function exhaustedSlotLabels(runs: Array<{ startedAt: string; discovery: 
     .filter((l) => seen[l].dry >= EXHAUSTED_AFTER && nowMs - seen[l].lastAt < EXHAUSTED_RETRY_DAYS * 86400000)
     .slice(0, MAX_SKIP_LABELS);
 }
+
+// -- Seven-day discovery aggregate (for /api/admin/cron-status) --
+
+export interface DiscoveryAggregate {
+  runs: number;
+  runsWithDiscovery: number;
+  searches: number;
+  failedSlots: number;
+  searchFailedRuns: number;
+  throttledRuns: number;
+  fallbackRuns: number;
+  statuses: { [status: string]: number };
+  failReasons: { [reason: string]: number };
+}
+
+/** Counts only: no product names, no ingredient text. */
+export function aggregateDiscovery(runs: Array<{ discovery: DiscoverySummary | null }>): DiscoveryAggregate {
+  const a: DiscoveryAggregate = {
+    runs: runs.length,
+    runsWithDiscovery: 0,
+    searches: 0,
+    failedSlots: 0,
+    searchFailedRuns: 0,
+    throttledRuns: 0,
+    fallbackRuns: 0,
+    statuses: {},
+    failReasons: {},
+  };
+  runs.forEach((r) => {
+    const d = r.discovery;
+    if (!d) return;
+    a.runsWithDiscovery++;
+    a.searches += d.requests;
+    a.failedSlots += d.failedSlots;
+    if (discoveryFailed(d)) a.searchFailedRuns++;
+    if ((d.byOutcome.throttled || 0) + (d.byOutcome.blocked || 0) > 0) a.throttledRuns++;
+    if (d.fallbackUsed) a.fallbackRuns++;
+    Object.keys(d.statuses || {}).forEach((k) => {
+      a.statuses[k] = (a.statuses[k] || 0) + d.statuses[k];
+    });
+    d.slots.forEach((sl) => {
+      if (FAILED_OUTCOME[sl.outcome]) a.failReasons[sl.reason] = (a.failReasons[sl.reason] || 0) + 1;
+    });
+  });
+  return a;
+}
