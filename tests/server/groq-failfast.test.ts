@@ -133,6 +133,14 @@ describe("gone models", () => {
     expect(isModelGone({ status: 500, message: "boom" })).toBe(false);
     expect(isModelGone(undefined)).toBe(false);
   });
+
+  it("isModelGone ignores the model's own output inside an error body", () => {
+    // The SDK puts the whole body into error.message; a json_validate_failed 400 carries failed_generation
+    const body = { error: { message: "Failed to generate JSON.", type: "invalid_request_error", code: "json_validate_failed", failed_generation: "earlier concerns are no longer supported; this does not exist" } };
+    expect(isModelGone({ status: 400, error: body, message: "400 " + JSON.stringify(body) })).toBe(false);
+    const gone = { error: { message: "The model `x` has been decommissioned", code: "model_x" } };
+    expect(isModelGone({ status: 400, error: gone, message: "400 " + JSON.stringify(gone) })).toBe(true);
+  });
 });
 
 describe("request shape", () => {

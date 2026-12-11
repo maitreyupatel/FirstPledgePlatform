@@ -117,13 +117,15 @@ export function validateAnalysisResult(
       ? parsed.confidence
       : 0.5;
   confidence = Math.min(1, Math.max(0, confidence));
-  if (!statusValid) {
+  // No rationale means the "verdict" has nothing behind it: flag it like an
+  // invalid status (the caller shows it but does not cache it) ...
+  const rationaleOk = typeof parsed?.rationale === "string" && parsed.rationale.trim().length > 0;
+  // ... and cap its confidence like one, so a status with nothing behind it
+  // falls under the per-ingredient publish gate (0.6) instead of reaching a
+  // published product with the placeholder text at the model's own confidence
+  if (!statusValid || !rationaleOk) {
     confidence = Math.min(confidence, 0.3);
   }
-
-  // No rationale means the "verdict" has nothing behind it: flag it like an
-  // invalid status (the caller shows it but does not cache it)
-  const rationaleOk = typeof parsed?.rationale === "string" && parsed.rationale.trim().length > 0;
 
   return {
     status,
