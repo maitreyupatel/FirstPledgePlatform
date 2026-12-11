@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import express, { type Request, type Response } from "express";
 import request from "supertest";
+import { TEST_ADMIN_API_KEY } from "../fixtures/adminKey";
 
 // Stub @supabase/supabase-js so auth.ts module-level createClient never calls the real SDK
 vi.mock("@supabase/supabase-js", () => ({
@@ -23,7 +24,14 @@ vi.mock("@supabase/supabase-js", () => ({
 
 async function buildApp(env: Record<string, string | undefined>) {
   // Wipe keys that should be absent
-  const keysToDelete = ["SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_API_KEY"];
+  const keysToDelete = [
+    "SUPABASE_URL",
+    "SUPABASE_ANON_KEY",
+    "SUPABASE_PUBLISHABLE_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "SUPABASE_SECRET_KEY",
+    "ADMIN_API_KEY",
+  ];
   keysToDelete.forEach((k) => delete process.env[k]);
   Object.assign(process.env, { NODE_ENV: "production" });
 
@@ -63,18 +71,18 @@ describe("requireAuth — service role key must NOT grant admin access (CSO Find
 
 describe("requireAuth — ADMIN_API_KEY", () => {
   it("grants access with the correct ADMIN_API_KEY", async () => {
-    const app = await buildApp({ ADMIN_API_KEY: "my-admin-key" });
+    const app = await buildApp({ ADMIN_API_KEY: TEST_ADMIN_API_KEY });
 
     const res = await request(app)
       .get("/protected")
-      .set("Authorization", "Bearer my-admin-key");
+      .set("Authorization", `Bearer ${TEST_ADMIN_API_KEY}`);
 
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
   });
 
   it("rejects an incorrect ADMIN_API_KEY", async () => {
-    const app = await buildApp({ ADMIN_API_KEY: "my-admin-key" });
+    const app = await buildApp({ ADMIN_API_KEY: TEST_ADMIN_API_KEY });
 
     const res = await request(app)
       .get("/protected")
@@ -84,7 +92,7 @@ describe("requireAuth — ADMIN_API_KEY", () => {
   });
 
   it("rejects when no Authorization header is sent", async () => {
-    const app = await buildApp({ ADMIN_API_KEY: "my-admin-key" });
+    const app = await buildApp({ ADMIN_API_KEY: TEST_ADMIN_API_KEY });
 
     const res = await request(app).get("/protected");
 

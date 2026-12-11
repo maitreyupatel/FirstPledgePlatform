@@ -204,7 +204,7 @@ export default function ProductCatalog() {
             <span style={{ color: "var(--fp-teal-bright)" }}>Fully Transparent</span>
           </h1>
           <p style={{ color: "var(--fp-text-secondary)", fontSize: "var(--text-sm)", maxWidth: 560 }}>
-            {products.length} products analyzed. Every ingredient AI-vetted against peer-reviewed science.
+            {products.length} products, rated mostly by AI, using Open Food Facts and Open Beauty Facts data.
           </p>
         </div>
 

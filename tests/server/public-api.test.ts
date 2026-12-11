@@ -59,8 +59,11 @@ describe("GET /api/health", () => {
     const { default: app } = await import("../../server/index.js");
 
     const res = await request(app).get("/api/health");
-    expect(res.status).toBe(200);
-    expect(res.body.status).toBe("ok");
+    expect(res.status).toBe(200); // liveness: always 200, even when the reads below fail
+    // The stub has no catalogFreshness/lastIngestRun, so both reads fail and the
+    // verdict is degraded (status "ok" now means the catalog and cron are healthy).
+    expect(res.body.status).toBe("degraded");
+    expect(res.body.reasons).toEqual(["catalog_unreadable", "run_log_unreadable"]);
   });
 });
 
@@ -84,6 +87,7 @@ describe("GET /api/products — edge caching (post-merge review 2026-09-26)", ()
     process.env.SUPABASE_URL = "https://example.supabase.co";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "service-key";
     process.env.SUPABASE_ANON_KEY = ""; // offline: no JWT verification attempt
+    process.env.SUPABASE_PUBLISHABLE_KEY = ""; // the new name wins over the legacy one
     process.env.ADMIN_API_KEY = "";
     vi.resetModules();
     return (await import("../../server/index.js")).default;

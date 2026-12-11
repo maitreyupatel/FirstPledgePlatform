@@ -47,10 +47,11 @@ async function getAuthToken(): Promise<string | null> {
     console.debug("Supabase auth not available, using fallback");
   }
   
-  // Fallback to localStorage tokens (for development)
-  return localStorage.getItem('admin_token') || 
-         localStorage.getItem('supabase_token') || 
-         localStorage.getItem('dev_api_key');
+  // Fallback to localStorage tokens (for development). No 'dev_api_key': the
+  // removed setup-auth.js stored the service-role key there, and the server
+  // has rejected that bearer since CSO Finding #1.
+  return localStorage.getItem('admin_token') ||
+         localStorage.getItem('supabase_token');
 }
 
 export async function apiRequest(
