@@ -6,18 +6,44 @@
  */
 
 import { Router, Request, Response } from "express";
+import { OpenFoodFactsService, type OFFProduct } from "../services/openFoodFactsService";
+import { offServiceOptionsFromEnv, type DiscoveryRecord } from "../services/offHttp";
 import { secretsMatch } from "../utils/secretsMatch";
-import { OpenFoodFactsService } from "../services/openFoodFactsService";
 import { AIVettingService } from "../services/aiVettingService";
 import { SupabaseStorage } from "../storage/supabaseStorage";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { parseIngredients } from "../utils/ingredientParser";
 import { brandKey } from "../utils/nameSimilarity";
-import { ingestOutcome, ingestTriggerOf, type IngestJob } from "../services/ingestTelemetry";
-import { PipelineRun } from "../services/pipelineRun";
+import {
+  ingestOutcome,
+  ingestTriggerOf,
+  type IngestJob,
+  summarizeDiscovery,
+  dailyRunOutcome,
+  buildRunSummary,
+  exhaustedSlotLabels,
+  type DiscoverySummary,
+  type QueueRunCounts,
+} from "../services/ingestTelemetry";
 import { evaluatePublishGate, ingredientInputsFromAnalyses } from "../services/publishGate";
-import { analysisCacheKey } from "../utils/cacheKey";
-import { genericDeclarationVerdict } from "../services/genericDeclarations";
+import {
+  type QueueRow,
+  type QueueNote,
+  type AttemptResult,
+  decodeQueueNote,
+  encodeQueueNote,
+  orderClaimable,
+  claimNote,
+  nextQueueState,
+  firstNote,
+  productFromQueueRow,
+  queueInsertOf,
+  remainingWork,
+  deadlineProgress,
+} from "../services/ingestQueue";
+import { cacheWindows, planRefresh, type IngredientRef, type StaleRow } from "../services/cacheRefresh";
+import { withForcedRefresh } from "../services/analysisContext";
+import { PipelineRun } from "../services/pipelineRun";
 import { supabaseServerKey } from "../../shared/supabaseKeys";
 import type { ProductType } from "@shared/types";
 
@@ -88,7 +114,7 @@ export function buildCronRouter(
   getStorage: () => SupabaseStorage
 ): Router {
   const router = Router();
-  const offService = new OpenFoodFactsService();
+  const offService = new OpenFoodFactsService(offServiceOptionsFromEnv(process.env));
 
   // Run telemetry is fail-open end to end: not even a storage that cannot
   // initialise (missing env) may break or hang a cron response.
@@ -116,6 +142,10 @@ export function buildCronRouter(
    *
    * Budget: CRON_BUDGET_MS (280s in production per vercel.json, under the
    * 300s maxDuration), enforced via deadlineAt inside analyzeIngredients.
+   *
+   * Order of work: products parked in product_queue by earlier runs first
+   * (their finished analyses are cached), then OFF/OBF discovery for whatever
+   * the queue did not cover. What this run cannot finish is parked for the next.
    */
   router.get("/daily-ingest", async (req: Request, res: Response) => {
     if (!verifyCronSecret(req, res)) return;
@@ -150,61 +180,202 @@ export function buildCronRouter(
     // Prevent multiple products from the same brand in a single run (e.g. 3 Coca-Cola variants)
     const brandsAddedThisRun = new Set<string>();
 
-    let products;
+    // One product of this run: claimed from product_queue (queued != null) or
+    // found by a search. `work` is the estimated count of fresh AI calls left.
+    type WorkItem = { product: OFFProduct; queued: { row: QueueRow; note: QueueNote } | null; work: number };
+    const queueCounts: QueueRunCounts = { claimed: 0, enqueued: 0, released: 0, failed: 0 };
+    let queueError: string | undefined;
+    const noteQueueError = (err: unknown) => {
+      queueError = err instanceof Error ? err.message : String(err);
+      console.warn("[cron/daily-ingest] product_queue unavailable:", queueError);
+    };
+
+    // Exact match first (barcode, then name + brand), then near-duplicate
+    // (spelling variant / word order) so the catalog never collects the same
+    // product twice under slightly different OFF record names. Three-valued:
+    // a queued row must never be closed as a duplicate because of a DB error.
     let dedupErrors = 0;
+    const existsState = async (name: string, brand: string, barcode: string): Promise<"yes" | "no" | "unknown"> => {
+      try {
+        // Same barcode = same product, whatever the brand string says
+        if (barcode && (await getStorage().hasBarcode(barcode))) return "yes";
+        if (await getStorage().findByNameAndBrand(name, brand)) return "yes";
+        return (await getStorage().hasSimilarProduct(name, brand)) ? "yes" : "no";
+      } catch (err) {
+        // Uniqueness unknown: skip this candidate (a later run retries it)
+        // rather than risk a duplicate or abort the whole run
+        dedupErrors++;
+        console.warn(`[cron/daily-ingest] duplicate check failed for "${name}", skipping:`, err instanceof Error ? err.message : err);
+        return "unknown";
+      }
+    };
+
+    // 1. The resume queue first: products an earlier run found but could not
+    // finish (their finished analyses are cached). Fail-open end to end: an
+    // unreadable queue is an empty one, recorded as queueError.
+    const known: { [barcode: string]: boolean } = {};
+    const claimed: WorkItem[] = [];
     try {
-      // checkExists: exact match first, then near-duplicate (spelling
-      // variant / word order) so the catalog never collects the same product
-      // twice under slightly different OFF record names.
-      products = await offService.fetchDailyProducts(COUNT, async (name, brand, barcode) => {
-        try {
-          // Same barcode = same product, whatever the brand string says
-          if (barcode && (await getStorage().hasBarcode(barcode))) return true;
-          const existing = await getStorage().findByNameAndBrand(name, brand);
-          if (existing) return true;
-          return await getStorage().hasSimilarProduct(name, brand);
-        } catch (err) {
-          // Uniqueness unknown: skip this candidate (a later run retries it)
-          // rather than risk a duplicate or abort the whole run
-          dedupErrors++;
-          console.warn(`[cron/daily-ingest] duplicate check failed for "${name}" — skipping:`, err instanceof Error ? err.message : err);
-          return true;
-        }
+      const storage = getStorage();
+      (await storage.queuedBarcodes()).forEach((b) => {
+        known[b] = true;
       });
+      const rows = orderClaimable(await storage.listClaimableQueue(25), Date.now());
+      for (let i = 0; i < rows.length && claimed.length < COUNT; i++) {
+        const row = rows[i];
+        const prev = decodeQueueNote(row.error_message);
+        const product = productFromQueueRow(row);
+        if (!product) {
+          const s = nextQueueState(prev, { kind: "unusable" }, Date.now());
+          await storage.finishQueued(row.id, s.status, encodeQueueNote(s.note), new Date().toISOString());
+          queueCounts.failed++;
+          continue;
+        }
+        const state = await existsState(product.name, product.brand, product.barcode);
+        if (state === "unknown") continue; // stays pending; dedupErrors counts it
+        if (state === "yes") {
+          const s = nextQueueState(prev, { kind: "duplicate" }, Date.now());
+          await storage.finishQueued(row.id, s.status, encodeQueueNote(s.note), new Date().toISOString());
+          continue;
+        }
+        const note = claimNote(prev, Date.now());
+        if (!(await storage.claimQueued(row, encodeQueueNote(note), new Date().toISOString()))) continue; // another run has it
+        claimed.push({ product: product, queued: { row: row, note: note }, work: remainingWork(product.ingredientsText, prev) });
+      }
     } catch (err) {
-      console.error("[cron/daily-ingest] OFF fetch failed:", err);
-      await finishRun(runId, "error", {}, { error: String(err) });
-      res.status(502).json({ error: "Failed to fetch from Open Food Facts", detail: String(err) });
-      return;
+      noteQueueError(err);
+    }
+    queueCounts.claimed = claimed.length;
+
+    // 2. Discovery only for what the queue did not cover.
+    let products: OFFProduct[] = [];
+    let discovery: DiscoverySummary | null = null; // null: no search was needed
+    let discoveryError: string | undefined;
+    let skipLabels: string[] = [];
+    const need = COUNT - claimed.length;
+    if (need > 0) {
+      // Search pages that were dry in their last two runs are not searched again
+      // for two weeks (read-only; any error just means no skip list).
+      try {
+        const recent = (await getStorage().recentIngestRuns(40)) as Array<{
+          job?: string;
+          started_at?: string;
+          detail?: { discovery?: DiscoverySummary } | null;
+        }>;
+        skipLabels = exhaustedSlotLabels(
+          recent
+            .filter((r) => r.job === "daily-ingest" && typeof r.started_at === "string")
+            .map((r) => ({ startedAt: r.started_at as string, discovery: (r.detail && r.detail.discovery) || null })),
+          Date.now()
+        );
+      } catch (_err) {
+        /* no skip list: every planned slot is searched */
+      }
+      // What each search answered (ingest_runs.detail.discovery): a throttled day
+      // must never be recorded as an empty catalog.
+      const discoveryRecords: DiscoveryRecord[] = [];
+      // Discovery shares the run budget but is capped, so search trouble never
+      // starves the AI work: 56 s of the 280 s production budget (15 s of 50 s).
+      const discoveryDeadline = startMs + Math.min(60_000, Math.max(15_000, Math.floor(budgetMs / 5)));
+      try {
+        products = await offService.fetchDailyProducts(
+          need,
+          async (name, brand, barcode) => {
+            if (barcode && known[barcode]) return true; // queued, in progress, or given up on
+            return (await existsState(name, brand, barcode)) !== "no"; // unknown skips it
+          },
+          (record) => {
+            discoveryRecords.push(record);
+          },
+          { deadlineAt: discoveryDeadline, skipLabels: skipLabels }
+        );
+      } catch (err) {
+        // Not an immediate stop: the verdict below decides, so a thrown search
+        // is recorded with the same evidence as an unanswered one.
+        console.error("[cron/daily-ingest] OFF fetch failed:", err);
+        discoveryError = String(err);
+      }
+      discovery = summarizeDiscovery(discoveryRecords);
     }
 
-    console.log(`[cron/daily-ingest] OFF returned ${products.length} products`);
+    const items: WorkItem[] = claimed.concat(
+      products.map((p) => ({ product: p, queued: null, work: remainingWork(p.ingredientsText) }))
+    );
+    console.log(`[cron/daily-ingest] ${claimed.length} from the queue, ${products.length} from OFF`);
 
-    if (products.length === 0) {
-      // Candidates skipped because the DB could not be read is an error, not
-      // a dry day — it must not pass the health watch silently
-      if (dedupErrors > 0) {
-        await finishRun(runId, "error", {}, { error: `${dedupErrors} duplicate check(s) failed; candidates skipped` });
-        res.status(502).json({ error: "Duplicate checks failed", dedupErrors });
+    if (items.length === 0) {
+      // Nothing to ingest. It is a dry day (no_candidates) only when every
+      // search was ANSWERED. Candidates skipped because the DB could not be
+      // read, a search that threw, or searches throttled or unanswered all
+      // leave the supply unknown: an error, which must not pass the health
+      // watch silently.
+      const verdict = dailyRunOutcome({ counts: {}, candidates: 0, discovery: discovery, dedupErrors: dedupErrors, discoveryError: discoveryError });
+      if (verdict.outcome === "error") {
+        await finishRun(runId, "error", {}, {
+          error: verdict.message,
+          discovery: discovery,
+          summary: buildRunSummary(discovery, 0, queueCounts, discoveryError),
+          skipLabels: skipLabels,
+          queueError: queueError,
+        });
+        if (discoveryError) res.status(502).json({ error: "Failed to fetch from Open Food Facts", detail: discoveryError });
+        else if (dedupErrors > 0) res.status(502).json({ error: "Duplicate checks failed", dedupErrors });
+        else res.status(502).json({ error: "Open Food Facts discovery failed", detail: verdict.message });
         return;
       }
-      await finishRun(runId, "no_candidates");
+      // A discovery that emitted no records at all (a mocked or older
+      // service) keeps the exact old record.
+      if (!discovery || discovery.records === 0) {
+        await finishRun(runId, "no_candidates");
+      } else {
+        await finishRun(runId, "no_candidates", {}, {
+          discovery: discovery,
+          summary: buildRunSummary(discovery, 0, queueCounts),
+          skipLabels: skipLabels,
+          queueError: queueError,
+        });
+      }
       res.json({ ingested: 0, results: [], message: "No usable products from OFF" });
       return;
     }
 
-    // Smallest products first: within the 60s budget it is better to COMPLETE
-    // a 5-ingredient product than to nibble at a 30-ingredient one. Larger
-    // products still converge across days via the analysis cache.
-    products.sort(
-      (a, b) => parseIngredients(a.ingredientsText).length - parseIngredients(b.ingredientsText).length
-    );
+    // Least remaining AI work first: within the budget it is better to COMPLETE
+    // a 5-ingredient product than to nibble at a 30-ingredient one (a queued
+    // product's cached progress counts as done). Larger products still
+    // converge across days via the analysis cache and the queue.
+    items.sort((a, b) => a.work - b.work);
 
-    for (const offProduct of products) {
+    // Record an item's outcome in the queue. A claimed row always gets its
+    // result; a discovered product is parked only when this run could not
+    // finish it (deadline, error, never started). Fail-open: a queue write
+    // that fails is recorded in the run detail and never stops the run.
+    const settle = async (item: WorkItem, result: AttemptResult): Promise<void> => {
+      try {
+        if (!item.queued) {
+          if (result.kind === "deadline" || result.kind === "error" || result.kind === "not_started") {
+            if (await getStorage().enqueueProduct(queueInsertOf(item.product, firstNote(result, Date.now())))) queueCounts.enqueued++;
+          }
+          return;
+        }
+        const s = nextQueueState(item.queued.note, result, Date.now());
+        await getStorage().finishQueued(item.queued.row.id, s.status, encodeQueueNote(s.note), new Date().toISOString());
+        if (s.status === "failed") queueCounts.failed++;
+        if (result.kind === "not_started") queueCounts.released++;
+      } catch (err) {
+        noteQueueError(err);
+      }
+    };
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const offProduct = item.product;
+      // Fresh AI calls the run had made before this item (see the deadline branch)
+      const freshBefore = run.counts.fresh;
       // Abort when the budget is spent (buffer before the platform kill)
       if (Date.now() - startMs > budgetMs) {
         run.stop("deadline");
         console.warn("[cron/daily-ingest] Approaching timeout — stopping early");
+        for (let j = i; j < items.length; j++) await settle(items[j], { kind: "not_started" });
         break;
       }
 
@@ -213,6 +384,7 @@ export function buildCronRouter(
         if (existing) {
           console.log(`[cron/daily-ingest] Skip "${offProduct.name}" — already in DB`);
           results.push({ name: offProduct.name, status: "skipped", published: false, reason: "already exists" });
+          await settle(item, { kind: "duplicate" });
           continue;
         }
 
@@ -220,6 +392,7 @@ export function buildCronRouter(
         if (brandsAddedThisRun.has(normalizedBrand)) {
           console.log(`[cron/daily-ingest] Skip "${offProduct.name}" — brand "${offProduct.brand}" already added this run`);
           results.push({ name: offProduct.name, status: "skipped", published: false, reason: "brand already added this run" });
+          await settle(item, { kind: "not_started" }); // a later run, not never
           continue;
         }
 
@@ -227,6 +400,7 @@ export function buildCronRouter(
         if (ingredientNames.length === 0) {
           console.warn(`[cron/daily-ingest] Skip "${offProduct.name}" — no parseable ingredients`);
           results.push({ name: offProduct.name, status: "skipped", published: false, reason: "no parseable ingredients" });
+          await settle(item, { kind: "unusable" });
           continue;
         }
 
@@ -256,7 +430,12 @@ export function buildCronRouter(
         // start one that the platform kill could cut in half. The analyses
         // are cached, so the next run finishes this product in seconds.
         if (Date.now() - startMs > budgetMs) {
-          throw Object.assign(new Error("Write deadline passed — product left for the next run (analyses cached)"), { deadline: true });
+          throw Object.assign(new Error("Write deadline passed: product left for the next run (analyses cached)"), {
+            deadline: true,
+            write: true,
+            done: toAnalyze.length,
+            total: toAnalyze.length,
+          });
         }
 
         const createdProduct = await getStorage().create({
@@ -282,6 +461,7 @@ export function buildCronRouter(
             ? `confidence ${overallConfidence.toFixed(2)}`
             : `draft — ${gate.reasons.join("; ")}`,
         });
+        await settle(item, { kind: "created" });
       } catch (err) {
         console.error(`[cron/daily-ingest] Error on "${offProduct.name}":`, err);
         results.push({
@@ -290,17 +470,42 @@ export function buildCronRouter(
           published: false,
           reason: err instanceof Error ? err.message : "unknown error",
         });
+        // A provider-wide rate limit says nothing about this product: it keeps
+        // its attempt, and starting the next one would only hit the same wall
+        const rl = err as { code?: string; cause?: { code?: string } } | null;
+        if (rl && (rl.code === "RATE_LIMITED" || (rl.cause && rl.cause.code === "RATE_LIMITED"))) {
+          for (let j = i; j < items.length; j++) await settle(items[j], { kind: "not_started" });
+          break;
+        }
         // Out of time: starting the next product would fire a fresh AI call
         // straight after this one's (no pacing pause) and cannot finish anyway
-        const e = err as { deadline?: boolean; stopRun?: boolean } | null;
-        if (e?.deadline === true) {
+        const dl = err as { deadline?: unknown; write?: unknown; stopRun?: unknown } | null;
+        if (dl && dl.deadline === true) {
           run.stop("deadline");
+          // The attempt was charged at claim. An item that made no fresh AI call
+          // (it started inside the reserve), or that only got what an earlier item
+          // of this run left over (CRON_PRODUCTS_PER_DAY=2), did not get a fair
+          // run: refund it like a never-started item, so a heavy product is not
+          // given up on after a few analyses. A write deadline keeps the charge
+          // (the analysis is finished and cached).
+          if (dl.write !== true && (run.counts.fresh === freshBefore || freshBefore > 0)) {
+            for (let j = i; j < items.length; j++) await settle(items[j], { kind: "not_started" });
+            break;
+          }
+          const progress = deadlineProgress(err);
+          await settle(item, { kind: "deadline", write: dl.write === true, done: progress.done, total: progress.total });
+          for (let j = i + 1; j < items.length; j++) await settle(items[j], { kind: "not_started" });
           break;
         }
         // The provider is down for the rest of the run (rate limit, 401/403,
-        // every model gone): the service already recorded run.stoppedBy, and
-        // the next product's fresh analyses would only fail the same way
-        if (e?.stopRun === true) break;
+        // every model gone): the service already recorded run.stoppedBy. That
+        // says nothing about this product, so it keeps its attempt, and the
+        // next product's fresh analyses would only fail the same way
+        if (dl && dl.stopRun === true) {
+          for (let j = i; j < items.length; j++) await settle(items[j], { kind: "not_started" });
+          break;
+        }
+        await settle(item, { kind: "error", msg: err instanceof Error ? err.message : "unknown error" });
       }
     }
 
@@ -314,9 +519,16 @@ export function buildCronRouter(
       // e.g. a product abandoned at the deadline — invisible before this log
       failed: results.filter((r) => r.status === "error").length,
     };
-    await finishRun(runId, ingestOutcome(counts), counts, {
+    const verdict = dailyRunOutcome({ counts: counts, candidates: items.length, discovery: discovery, dedupErrors: dedupErrors, discoveryError: discoveryError });
+    await finishRun(runId, verdict.outcome, counts, {
       results,
       elapsed_s: Number(totalElapsed),
+      error: verdict.message,
+      discovery: discovery,
+      summary: buildRunSummary(discovery, items.length, queueCounts, discoveryError),
+      skipLabels: skipLabels,
+      queue: queueCounts,
+      queueError: queueError,
       pipeline: run.toJSON(),
     });
     console.log(`[cron/daily-ingest] DONE in ${totalElapsed}s — ${results.filter(r => r.published).length} published`);
@@ -326,6 +538,7 @@ export function buildCronRouter(
       published: results.filter((r) => r.published).length,
       elapsed_s: totalElapsed,
       results,
+      queue: queueCounts,
     });
   });
 
@@ -354,23 +567,21 @@ export function buildCronRouter(
     const supabase = getStaleRefreshClient(supabaseUrl, supabaseKey);
     const runId = await startRun("refresh-stale-ingredients", req);
 
-    const refreshDays = parseInt(process.env.INGREDIENT_REFRESH_DAYS ?? "30", 10);
-    const cutoff = new Date(Date.now() - refreshDays * 24 * 60 * 60 * 1000).toISOString();
+    const windows = cacheWindows(process.env);
+    const cutoff = new Date(Date.now() - windows.refreshDays * 24 * 60 * 60 * 1000).toISOString();
     const { stopAfterMs, fetchLimit } = computeRefreshBudget(process.env.CRON_BUDGET_MS);
 
-    // A row whose name is not its own cache key was written under an older
-    // key scheme ("preservative-e211", now "ins 211"). Nothing reads it any
-    // more, and refreshing it only rewrites the canonical row, so it would
-    // stay the "oldest stale" row forever. Page past such rows until enough
-    // real ones are collected — a fixed over-fetch would eventually be all
-    // legacy rows and refresh nothing while reporting ok (review round 2).
-    type StaleRow = { ingredient_name: string; product_type: string };
-    const staleRows_: StaleRow[] = [];
-    const PAGE = Math.max(fetchLimit * 3, 30);
-    for (let page = 0; page < 10 && staleRows_.length < fetchLimit; page++) {
+    // Every row past the refresh window, oldest first (bounded: 5 pages of
+    // 1000). Which of them to renew, and in what order, is planRefresh's job.
+    // It also skips the rows that would stay "oldest stale" for good: legacy
+    // keys ("preservative-e211", now "ins 211") and generic declarations
+    // (fixed verdict, never cached) are never rewritten by a refresh.
+    const PAGE = 1000;
+    const due: StaleRow[] = [];
+    for (let page = 0; page < 5; page++) {
       const { data: rows, error } = await supabase
         .from("ingredient_analyses")
-        .select("ingredient_name, product_type")
+        .select("ingredient_name, product_type, last_analyzed_at")
         .lt("last_analyzed_at", cutoff)
         .order("last_analyzed_at", { ascending: true })
         .range(page * PAGE, page * PAGE + PAGE - 1);
@@ -381,20 +592,33 @@ export function buildCronRouter(
         return;
       }
       const batch = (rows ?? []) as StaleRow[];
-      for (const row of batch) {
-        if (staleRows_.length >= fetchLimit) break;
-        if (analysisCacheKey(row.ingredient_name) !== row.ingredient_name) continue;
-        // A generic declaration has a fixed verdict that is never cached, so
-        // its old row is never rewritten and would stay "oldest" for good
-        if (genericDeclarationVerdict(row.ingredient_name, row.product_type as ProductType)) continue;
-        staleRows_.push(row);
-      }
-      if (batch.length < PAGE) break; // no more stale rows
+      for (let i = 0; i < batch.length; i++) due.push(batch[i]);
+      if (batch.length < PAGE) break; // no more due rows
     }
-    console.log(`[cron/refresh-stale-ingredients] ${staleRows_.length} stale ingredients to refresh`);
 
-    if (staleRows_.length === 0) {
-      await finishRun(runId, "ok");
+    // Which due rows any stored product uses. Fail-open: without it the plan
+    // falls back to oldest first, which is what this cron always did.
+    let refs: IngredientRef[] | null = null;
+    try {
+      refs = await getStorage().ingredientReferences();
+    } catch (err) {
+      console.warn(
+        "[cron/refresh-stale-ingredients] ingredient references unavailable, refreshing oldest first:",
+        err instanceof Error ? err.message : err
+      );
+    }
+    const plan = planRefresh(due, refs, fetchLimit, Date.now());
+    const planDetail = {
+      mode: plan.mode,
+      due: plan.due,
+      skipped: plan.skipped,
+      reuseDays: windows.reuseDays,
+      refreshDays: windows.refreshDays,
+    };
+    console.log(`[cron/refresh-stale-ingredients] ${plan.picks.length} of ${due.length} due ingredients to refresh (${plan.mode})`);
+
+    if (plan.picks.length === 0) {
+      await finishRun(runId, "ok", {}, { plan: planDetail });
       res.json({ refreshed: 0, message: "No stale ingredients" });
       return;
     }
@@ -407,8 +631,8 @@ export function buildCronRouter(
     // (ingest_runs.detail.pipeline), shared by every refresh below.
     const run = new PipelineRun("refresh-stale-ingredients");
 
-    for (let i = 0; i < staleRows_.length; i++) {
-      const row = staleRows_[i];
+    for (let i = 0; i < plan.picks.length; i++) {
+      const row = plan.picks[i];
       // The service stopped the run (rate limit, 401/403, every model gone):
       // every further refresh would fail the same way
       if (run.stopped) break;
@@ -426,8 +650,18 @@ export function buildCronRouter(
       }
       try {
         const pt = (row.product_type || "cosmetic") as ProductType;
-        await aiVettingService.analyzeIngredient(row.ingredient_name, pt, { run });
-        refreshed.push(`${row.ingredient_name} (${pt})`);
+        // Forced: a row younger than the ingest reuse window would otherwise
+        // come straight back from the cache while this run reports it renewed
+        const notCachedBefore = run.counts.notCached;
+        await withForcedRefresh(() => aiVettingService.analyzeIngredient(row.ingredient_name, pt, { run }));
+        // A call that resolved without writing (provider failure on a registry-backed
+        // row, a degraded answer, a failed upsert) did not renew the row: it is not
+        // refreshed, it stays due, and the run records the failure
+        if (run.counts.notCached > notCachedBefore) {
+          failed.push(row.ingredient_name);
+        } else {
+          refreshed.push(`${row.ingredient_name} (${pt})`);
+        }
       } catch (err) {
         console.error(`[cron/refresh-stale] Failed for "${row.ingredient_name}":`, err);
         failed.push(row.ingredient_name);
@@ -440,6 +674,7 @@ export function buildCronRouter(
     await finishRun(runId, ingestOutcome(refreshCounts), refreshCounts, {
       refreshed,
       failed,
+      plan: planDetail,
       pipeline: run.toJSON(),
     });
     res.json({ refreshed: refreshed.length, failed: failed.length, names: refreshed });

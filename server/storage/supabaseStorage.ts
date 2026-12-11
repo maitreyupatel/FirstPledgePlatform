@@ -10,6 +10,8 @@ import type {
   IngestRunRecord,
   IngestTrigger,
 } from "../services/ingestTelemetry.js";
+import type { IngredientRef } from "../services/cacheRefresh.js";
+import type { QueueRow, QueueStatus, queueInsertOf } from "../services/ingestQueue.js";
 import {
   Ingredient,
   Product,
@@ -18,6 +20,8 @@ import {
   SafetyStatus,
 } from "../../shared/types";
 import { supabaseServerKey } from "../../shared/supabaseKeys";
+
+type QueueInsert = ReturnType<typeof queueInsertOf>;
 
 // Storage input types (previously defined in memStorage.ts)
 export interface CreateIngredientInput {
@@ -261,6 +265,122 @@ export class SupabaseStorage {
     } catch {
       return [];
     }
+  }
+
+  /**
+   * Every stored product's ingredient lines with the product's status and
+   * type: the weekly refresh ranks cache rows by it (rows used by published
+   * products first). Paged (Supabase caps a response at 1000 rows by default);
+   * two plain queries, no embedding. THROWS on a failed read, so the caller
+   * can tell "no references" from "unreadable" and fall back to oldest-first.
+   */
+  async ingredientReferences(): Promise<IngredientRef[]> {
+    const PAGE = 1000;
+    const byId: { [id: string]: { published: boolean; productType: string } } = {};
+    for (let page = 0; page < 20; page++) {
+      const { data, error } = await this.supabase
+        .from("products")
+        .select("id, status, product_type")
+        .order("id", { ascending: true })
+        .range(page * PAGE, page * PAGE + PAGE - 1);
+      if (error) throw new Error(`ingredientReferences (products) failed: ${error.message}`);
+      const rows = (data ?? []) as Array<{ id: string; status: string; product_type: string }>;
+      rows.forEach((p) => {
+        byId[p.id] = { published: p.status === "published", productType: p.product_type };
+      });
+      if (rows.length < PAGE) break;
+    }
+    const out: IngredientRef[] = [];
+    for (let page = 0; page < 50; page++) {
+      const { data, error } = await this.supabase
+        .from("ingredients")
+        .select("product_id, name")
+        .order("id", { ascending: true })
+        .range(page * PAGE, page * PAGE + PAGE - 1);
+      if (error) throw new Error(`ingredientReferences (ingredients) failed: ${error.message}`);
+      const rows = (data ?? []) as Array<{ product_id: string; name: string }>;
+      rows.forEach((r) => {
+        const p = byId[r.product_id];
+        if (p) out.push({ name: r.name, productType: p.productType, published: p.published });
+      });
+      if (rows.length < PAGE) break;
+    }
+    return out;
+  }
+
+  // -- Resume queue (product_queue, migration 004) --
+  // Service role only (RLS default-deny). Reads THROW so the cron can tell
+  // "empty" from "unreadable"; the cron itself treats an unreadable queue as
+  // an empty one and records queueError in the run detail.
+
+  /** Rows a run may claim: cron_auto, pending or processing, oldest first. */
+  async listClaimableQueue(limit = 25): Promise<QueueRow[]> {
+    const { data, error } = await this.supabase
+      .from("product_queue")
+      .select("*")
+      .eq("source", "cron_auto")
+      .in("status", ["pending", "processing"])
+      .order("requested_at", { ascending: true })
+      .limit(limit);
+    if (error) throw new Error(`listClaimableQueue failed: ${error.message}`);
+    return (data ?? []) as QueueRow[];
+  }
+
+  /** Barcodes discovery must not pick again: queued, in progress, or given up on. */
+  async queuedBarcodes(): Promise<string[]> {
+    const { data, error } = await this.supabase
+      .from("product_queue")
+      .select("barcode")
+      .neq("status", "done")
+      .not("barcode", "is", null)
+      .limit(1000);
+    if (error) throw new Error(`queuedBarcodes failed: ${error.message}`);
+    return ((data ?? []) as Array<{ barcode: string }>).map((r) => r.barcode);
+  }
+
+  /**
+   * Park a product. Plain INSERT, never upsert: production may have only the
+   * partial unique index (000_all_migrations.sql), which ON CONFLICT
+   * (barcode) cannot use. A duplicate barcode (23505) means "already queued".
+   */
+  async enqueueProduct(row: QueueInsert): Promise<boolean> {
+    const { error } = await this.supabase.from("product_queue").insert(row);
+    if (!error) return true;
+    if ((error as { code?: string }).code === "23505") return false;
+    throw new Error(`enqueueProduct failed: ${error.message}`);
+  }
+
+  /** Compare-and-set claim: true only when THIS call moved the row to processing. */
+  async claimQueued(row: QueueRow, note: string, nowIso: string): Promise<boolean> {
+    let q = this.supabase
+      .from("product_queue")
+      .update({ status: "processing", processed_at: nowIso, error_message: note })
+      .eq("id", row.id)
+      .eq("status", row.status);
+    q = row.processed_at ? q.eq("processed_at", row.processed_at) : q.is("processed_at", null);
+    const { data, error } = await q.select("id");
+    if (error) throw new Error(`claimQueued failed: ${error.message}`);
+    return Array.isArray(data) && data.length === 1;
+  }
+
+  async finishQueued(id: string, status: QueueStatus, note: string, nowIso: string): Promise<void> {
+    const { error } = await this.supabase
+      .from("product_queue")
+      .update({ status, processed_at: nowIso, error_message: note })
+      .eq("id", id);
+    if (error) throw new Error(`finishQueued failed: ${error.message}`);
+  }
+
+  /** Admin view of the queue (cron-status). */
+  async queueRows(limit = 200): Promise<QueueRow[]> {
+    const { data, error } = await this.supabase
+      .from("product_queue")
+      .select("*")
+      .eq("source", "cron_auto")
+      .order("requested_at", { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(`queueRows failed: ${error.message}`);
+    return (data ?? []) as QueueRow[];
   }
 
   /**

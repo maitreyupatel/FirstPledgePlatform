@@ -2,6 +2,8 @@ import { createClient } from "@supabase/supabase-js";
 import type { IngredientAnalysis } from "./aiVettingService";
 import type { ProductType } from "@shared/types";
 import { analysisCacheKey } from "../utils/cacheKey";
+import { cacheWindows } from "./cacheRefresh";
+import { isRefreshForced } from "./analysisContext";
 import { supabaseServerKey } from "../../shared/supabaseKeys";
 
 interface StoredAnalysis {
@@ -26,9 +28,17 @@ interface StoredAnalysis {
 
 export class IngredientAnalysisService {
   private supabase;
-  private refreshDays: number;
+  /** Ingest reuse window in days (INGEST_REUSE_DAYS, default 90): older rows are re-analysed before use. */
+  private reuseDays: number;
 
-  constructor(refreshDays: number = 30) {
+  /**
+   * @param _legacyRefreshDays ignored on purpose. aiVettingService still passes
+   *   INGREDIENT_REFRESH_DAYS here, but that is the WEEKLY REFRESH window (rows
+   *   due for the background renewal, default 30). How long an ingest may reuse
+   *   a cached analysis is a separate setting, INGEST_REUSE_DAYS (default 90),
+   *   read from the environment below (see cacheRefresh.ts).
+   */
+  constructor(_legacyRefreshDays?: number) {
     const supabaseUrl = process.env.SUPABASE_URL;
     const supabaseServiceRoleKey = supabaseServerKey();
 
@@ -42,7 +52,7 @@ export class IngredientAnalysisService {
         persistSession: false
       }
     });
-    this.refreshDays = refreshDays;
+    this.reuseDays = cacheWindows(process.env).reuseDays;
   }
 
   /** Cache key — see server/utils/cacheKey.ts (code-shared, damaged names isolated). */
@@ -119,6 +129,9 @@ export class IngredientAnalysisService {
 
   shouldRefreshAnalysis(analysis: IngredientAnalysis | null): boolean {
     if (!analysis) return true;
+    // A forced re-analysis (weekly refresh, admin refresh) sees every row as
+    // stale, whatever its age: see analysisContext.ts
+    if (isRefreshForced()) return true;
 
     const timestamp = (analysis as any).lastAnalyzedAt || (analysis as any).updatedAt;
     // No timestamp means the analysis was computed in-memory this request —
@@ -129,7 +142,7 @@ export class IngredientAnalysisService {
     if (Number.isNaN(lastAnalyzed.getTime())) return true;
 
     const daysSinceAnalysis = (Date.now() - lastAnalyzed.getTime()) / (1000 * 60 * 60 * 24);
-    return daysSinceAnalysis > this.refreshDays;
+    return daysSinceAnalysis > this.reuseDays;
   }
 
   /** Build the DB row shared by all write paths, with bounds enforced. */

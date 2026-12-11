@@ -19,6 +19,10 @@ import { describeSupabaseKeys, keyKind, supabaseServerKey } from "../shared/supa
 import { SupabaseStorage } from "./storage/supabaseStorage";
 import { buildSourceUrl as buildEwgSourceUrl } from "./utils/ewgUrlBuilder";
 import { AIVettingService } from "./services/aiVettingService";
+import { withForcedRefresh } from "./services/analysisContext";
+import { aggregateDiscovery, type DiscoverySummary } from "./services/ingestTelemetry";
+import { queueStats, decodeQueueNote, sourceOfQueueRow, QUEUE_MAX_ATTEMPTS } from "./services/ingestQueue";
+import { cacheWindows } from "./services/cacheRefresh";
 import { requireAuth, optionalAuth } from "./middleware/auth";
 import { jsonProduct, jsonText } from "./middleware/jsonBody";
 import { apiErrorHandler } from "./middleware/errorHandler";
@@ -516,7 +520,13 @@ app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, vetIngredi
     if (!typeParam.success) {
       return res.status(400).json({ error: "Invalid productType" });
     }
-    const analysis = await aiVettingService.analyzeIngredient(req.params.name, typeParam.data);
+    // Forced: the cache would otherwise answer for any row inside the ingest
+    // reuse window (INGEST_REUSE_DAYS), and an admin who presses refresh
+    // expects a fresh analysis. (Local consts: the module-level service
+    // variable is not narrowed inside the closure.)
+    const ai = aiVettingService;
+    const type = typeParam.data;
+    const analysis = await withForcedRefresh(() => ai.analyzeIngredient(req.params.name, type));
     res.json(analysis);
   } catch (error) {
     console.error("Error refreshing analysis:", error);
@@ -655,6 +665,7 @@ app.get("/api/admin/cron-status", requireAuth, async (_req, res) => {
     const storageInstance = getStorage();
     // All statuses: a draft is a successful ingest held for review (E4.10)
     const allProducts = await storageInstance.list({ includeUnpublished: true, limit: 2000 });
+    const recentRuns = await storageInstance.recentIngestRuns(14);
 
     const now = new Date();
     const last7Days: Array<{ date: string; added: number; published: number; drafts: number }> = [];
@@ -671,6 +682,16 @@ app.get("/api/admin/cron-status", requireAuth, async (_req, res) => {
     nextRunUTC.setUTCHours(9, 0, 0, 0);
     if (nextRunUTC <= now) nextRunUTC.setUTCDate(nextRunUTC.getUTCDate() + 1);
 
+    // One unreadable part must not take the whole status page down
+    const part = async <T>(fn: () => T | Promise<T>): Promise<T | { error: string }> => {
+      try {
+        return await fn();
+      } catch (err) {
+        console.warn("[cron-status] part unavailable:", err instanceof Error ? err.message : err);
+        return { error: "unavailable" };
+      }
+    };
+
     res.json({
       total_products: allProducts.length,
       published: allProducts.filter((p) => p.status === "published").length,
@@ -679,7 +700,43 @@ app.get("/api/admin/cron-status", requireAuth, async (_req, res) => {
       cron_schedule: "0 9 * * *",
       next_run_utc: nextRunUTC.toISOString(),
       // Every invocation with counts, outcome and per-product reasons
-      recent_runs: await storageInstance.recentIngestRuns(14),
+      recent_runs: recentRuns,
+      // Ingest pipeline signals: each part fails on its own, never the response
+      discovery_7d: await part(() =>
+        aggregateDiscovery(
+          (recentRuns as Array<{ job?: string; started_at?: string; detail?: { discovery?: DiscoverySummary } | null }>)
+            .filter((r) => r.job === "daily-ingest" && !!r.started_at && now.getTime() - Date.parse(r.started_at) <= 7 * 86_400_000)
+            .map((r) => ({ discovery: (r.detail && r.detail.discovery) || null }))
+        )
+      ),
+      // Products parked by the daily run, and why (names are fine: admin only)
+      queue: await part(async () => {
+        const rows = await storageInstance.queueRows(200);
+        return {
+          ...queueStats(rows),
+          maxAttempts: QUEUE_MAX_ATTEMPTS,
+          items: rows
+            .filter((r) => r.status !== "done")
+            .slice(0, 25)
+            .map((r) => {
+              const n = decodeQueueNote(r.error_message);
+              return {
+                name: r.product_name,
+                brand: r.brand,
+                barcode: r.barcode,
+                source: sourceOfQueueRow(r),
+                status: r.status,
+                attempts: n.attempts,
+                reason: n.reason,
+                progress: typeof n.done === "number" && typeof n.total === "number" ? n.done + "/" + n.total : null,
+                lastError: n.msg ?? null,
+                requestedAt: r.requested_at,
+                processedAt: r.processed_at,
+              };
+            }),
+        };
+      }),
+      cache_windows: cacheWindows(process.env),
     });
   } catch (error) {
     console.error("Error in /api/admin/cron-status:", error);

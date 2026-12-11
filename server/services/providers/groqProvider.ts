@@ -46,15 +46,16 @@ export function resetDeadModels(): void {
 export function isModelGone(error: any): boolean {
   const body = (error && error.error) || {};
   const code = String(body.code || (body.error && body.error.code) || "");
-  const msg = String((error && error.message) || "");
-  return (
-    code === "model_decommissioned" ||
-    code === "model_not_found" ||
-    (error && error.status === 404) ||
-    msg.indexOf("decommissioned") !== -1 ||
-    msg.indexOf("does not exist") !== -1 ||
-    msg.indexOf("no longer supported") !== -1
-  );
+  if (code === "model_decommissioned" || code === "model_not_found" || (error && error.status === 404)) return true;
+  // The wording hints are read from the provider's OWN message. The SDK puts the
+  // whole response body into error.message, and a 400 body can carry the model's
+  // own output (failed_generation): matching that could mark a healthy model
+  // dead for the whole process. Only an error with no parsed body (a plain
+  // Error, a non-JSON answer) is matched on error.message.
+  const hasBody = !!error && !!error.error && typeof error.error === "object";
+  const own = body.message || (body.error && body.error.message);
+  const msg = String(hasBody ? (typeof own === "string" ? own : "") : (error && error.message) || "");
+  return msg.indexOf("decommissioned") !== -1 || msg.indexOf("does not exist") !== -1 || msg.indexOf("no longer supported") !== -1;
 }
 
 /** Token usage of one call; the fields may be absent (mocks, older responses). */

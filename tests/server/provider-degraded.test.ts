@@ -30,6 +30,12 @@ describe("validateAnalysisResult marks degraded output", () => {
     expect(r.degraded).toBe(true);
   });
 
+  it("a missing or blank rationale cannot keep a high confidence (it must fall under the publish gates)", () => {
+    expect(validateAnalysisResult({ ...valid, rationale: undefined, confidence: 0.95 }, "x", "default").confidence).toBeLessThanOrEqual(0.3);
+    expect(validateAnalysisResult({ ...valid, rationale: "  ", confidence: 0.95 }, "x", "default").confidence).toBeLessThanOrEqual(0.3);
+    expect(validateAnalysisResult({ ...valid, confidence: 0.95 }, "x", "default").confidence).toBe(0.95); // a real rationale is untouched
+  });
+
   it("a blank rationale is degraded", () => {
     expect(validateAnalysisResult({ ...valid, rationale: "   " }, "x", "default").degraded).toBe(true);
   });
