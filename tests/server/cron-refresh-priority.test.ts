@@ -41,12 +41,14 @@ beforeEach(() => {
 
 function harness(references: () => Promise<unknown>) {
   const forced: boolean[] = [];
-  // The forced scope is read at call time, so the call arguments stay (name, type)
+  // The forced scope is read at call time. The call also carries the run's
+  // PipelineRun as { run } (the AI pipeline PR), and the loop paces between calls.
   const ai = {
-    analyzeIngredient: vi.fn(async (_name: string, _type: string) => {
+    analyzeIngredient: vi.fn(async (_name: string, _type: string, _opts?: { run?: unknown }) => {
       forced.push(isRefreshForced());
       return {};
     }),
+    pace: vi.fn().mockResolvedValue(undefined),
   };
   const storage = {
     startIngestRun: vi.fn().mockResolvedValue("run-1"),
@@ -68,11 +70,14 @@ describe("GET /api/cron/refresh-stale-ingredients: priority and force", () => {
     const res = await run();
 
     expect(res.status).toBe(200);
-    expect(ai.analyzeIngredient.mock.calls).toEqual([
+    expect(ai.analyzeIngredient.mock.calls.map((c) => [c[0], c[1]])).toEqual([
       ["sugar", "food"],
       ["guar gum", "food"],
     ]);
     expect(forced).toEqual([true, true]);
+    // every refresh shares one PipelineRun, and is paced from the second on
+    expect(ai.analyzeIngredient.mock.calls.every((c) => !!c[2] && !!c[2].run)).toBe(true);
+    expect(ai.pace).toHaveBeenCalledTimes(1);
     expect(storage.finishIngestRun).toHaveBeenCalledWith(
       "run-1",
       "ok",
