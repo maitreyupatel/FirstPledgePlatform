@@ -1,5 +1,40 @@
 # Changelog
 
+## [Unreleased] — 2026-12-11
+
+PRs #21, #24, #25 and #26, after the 2026-12-04 health check. VERSION is still 1.1.0.0.
+
+### Security
+
+- **JSON bodies are parsed per route, after authentication** (patched body-parser DoS, GHSA-27r3-jxmh-p828); `/api` is rate limited per client IP; errors return JSON and never a stack trace.
+- **`ADMIN_API_KEY` must be at least 32 characters**; the public sign-up UI is gone; `X-Powered-By` is off.
+- **Supabase `sb_publishable_` / `sb_secret_` keys are supported** (legacy keys remain a fallback); a server key in a `VITE_` variable fails the build.
+- **Scripts refuse remote writes** unless `CONFIRM_SUPABASE_PROJECT_REF` matches; tests never load `.env`.
+- CI runs on Node 24 with `npm run build` and `npm audit --omit=dev`; `main` is protected by a ruleset (PR plus both checks).
+
+### Added
+
+- **`/api/health` contract**: `status` (`ok` or `degraded`), `reasons[]` and `warnings[]`. The daily health watch opens, updates and closes one `health-watch` issue and has keepalive jobs against GitHub's 60-day auto-disable.
+- **Methodology page** (`/how-ratings-are-made`), a site footer and per-product Open Food Facts / Open Beauty Facts (ODbL) attribution; citations are labelled "Search link" when they are not a registry source.
+- **Per-run AI telemetry** in `ingest_runs.detail.pipeline`; **discovery telemetry** in `detail.discovery`; `/api/admin/cron-status` shows what the searches answered, what is parked and the cache windows.
+- **Resume queue**: a product the daily run cannot finish before its deadline is parked in `product_queue` and resumed first next run.
+- `INGEST_REUSE_DAYS`, `EWG_LOOKUP`, `OFF_CONTACT`, `OFF_SAL_FALLBACK`.
+
+### Changed
+
+- **A non-retryable provider failure (401/403, rate limit, every model gone) stops the run** instead of burning the rest of the budget; a provider failure or degraded answer is never cached or published as a verdict, and the admin vet and refresh routes answer 500 instead of a template verdict.
+- **Open Food Facts discovery** is honest (User-Agent), paced and bounded; a daily run that created nothing because its searches failed is outcome `error`, not `ok`.
+- **Weekly refresh** renews rows used by published products first, forces a real re-analysis and is paced; ingest reuses a cached analysis for `INGEST_REUSE_DAYS` (90).
+- EWG lookup is off unless `EWG_LOOKUP=true`; Google CSE is optional and sticky-off after a 400/403; `/api/vet-ingredients` keeps the registry URL the pipeline chose.
+
+### Removed
+
+- Groq Compound research, `applyVerification`, `CitationService` and the `COMPOUND_RESEARCH` / `GROQ_COMPOUND_MODEL` knobs; testimonials, "x/10" scores, the "Verified" badge, the newsletter box and the claim that every rating has human sign-off; the bulk and trial ingest scripts.
+
+### Data
+
+- 129 guarded edits repaired INS-code text and verdict alignment in cached analyses and ingredient rows (Amul Lassi 200ml and Bisleri 1ltr now read overall safe); two products with banned or unsafe ingredients (Glow & Lovely, a sunscreen spray) were unpublished.
+
 ## [Unreleased] — 2026-09-26
 
 PRs #16–#19 (deployed to Production 2026-09-26, main 7ba9b05) plus the post-merge hardening PR. VERSION is still 1.1.0.0; the bump is tracked in backlog E7.6.

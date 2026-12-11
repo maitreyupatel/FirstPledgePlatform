@@ -21,7 +21,7 @@ Tests live in `tests/server/` and `tests/client/` (both run in the node environm
 
 ## CI
 
-`.github/workflows/ci.yml` runs `npm ci`, `npm run check` (tsc) and `npm test` on every PR and every push to main, plus gitleaks (`.gitleaks.toml`). The gitleaks run on a PR is the real gate: on a push to main it scans nothing for a merge commit, so `.github/workflows/secret-scan-full.yml` scans the whole history weekly (Mon 03:17 UTC) and on demand. Do not merge a red run.
+`.github/workflows/ci.yml` runs on Node 24: `npm ci`, `npm run check` (tsc), `npm test`, `npm run build` and `npm audit --omit=dev` on every PR and every push to main (job "check + test"), plus gitleaks (job "secret scan", `.gitleaks.toml`). Both jobs are required checks of the `main` ruleset. The gitleaks run on a PR is the real gate: on a push to main it scans nothing for a merge commit, so `.github/workflows/secret-scan-full.yml` scans the whole history weekly (Mon 03:17 UTC) and on demand. Do not merge a red run.
 
 ## Test layers
 
@@ -38,6 +38,9 @@ Tests live in `tests/server/` and `tests/client/` (both run in the node environm
 - Test the **behaviour**, not the implementation — e.g., "returns 401" not "calls `res.status(401)`"
 - Mock `@supabase/supabase-js` when testing auth middleware so tests never hit the network
 - Set `VERCEL=1` (already in `vitest.config.ts`) to prevent Express from binding a port on import
+- Tests never load `.env` (`envDir: false`) and use no real network and no real sleeps: inject the transport and a no-op `sleep`
+- Admin-auth tests use `TEST_ADMIN_API_KEY` from `tests/fixtures/adminKey.ts`; an `ADMIN_API_KEY` shorter than 32 characters is ignored by the server
+- A stub of `AIVettingService` for the cron routes needs `pace()`, and `analyzeIngredient` receives `(name, type, { run })`
 
 ## Test expectations
 

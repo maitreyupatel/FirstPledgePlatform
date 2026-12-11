@@ -1,5 +1,15 @@
 # IMPROVEMENTS.md — Audit Log
 
+# Session 12: health check and remediation (2026-12-04 to 2026-12-11)
+
+A read-only health check on 2026-12-04 found a site that looked fine and was not: GitHub had auto-disabled both scheduled workflows, the health endpoint always said "ok", the daily ingest had been starved by Open Food Facts' anonymous throttle and logged it as "no candidates", Groq Compound (the grounding layer) had been dead since 2026-09-21, wrong INS codes sat in most published food rationales, and the rating copy claimed human sign-off that did not exist.
+
+- **Security (#21)**: per-route body parsing after auth, rate limit, Node 24 CI with build and audit, admin key length, no sign-up UI, remote-write guard, new Supabase key names. The Vercel preview failed first: Vercel puts the commit message into `VITE_VERCEL_GIT_COMMIT_MESSAGE`, and the key guard matched the bare prefix `sb_secret_` in prose. Found by bisecting on draft PRs; fixed by matching the key shape, with a regression test.
+- **Trust and monitoring (#24)**: honest copy, methodology page, ODbL attribution, `/api/health` `status` / `reasons` / `warnings`, issue-based health watch, keepalive jobs.
+- **Data repair**: backups first, then 129 guarded row edits (md5-checked, read-back verified, undo log kept); two rows were skipped on purpose because the 09:01 cron had refreshed them first. Glow & Lovely and a sunscreen spray were unpublished.
+- **AI pipeline (#25)** and **ingest (#26)**: see the changelog. Both were built by agents in separate worktrees against written specs, with regression tests written red first, then merged with main and re-verified.
+- **Left for the owner**: key revocations and rotations, the Supabase key switch (deadline 2026-12-31) and the Vercel settings listed at the top of TODOS.md.
+
 # Session 11 (cont.): merge, post-merge verification and hardening (2026-09-26)
 
 #16 → #17 → #18 → #19 merged 12:33–12:34 UTC with merge commits (main
