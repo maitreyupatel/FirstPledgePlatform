@@ -459,8 +459,10 @@ export class AIVettingService {
     fresh: IngredientAnalysis,
     o: { authoritative: boolean; cacheable: boolean }
   ): Promise<IngredientAnalysis> {
-    if (o.cacheable) await this.cacheResult(name, productType, fresh);
-    else ctx.run.counts.notCached += 1;
+    // notCached counts every fresh analysis that wrote nothing (not cacheable, no
+    // storage, or the upsert failed): the weekly refresh reads it to tell a
+    // renewed row from one that only resolved.
+    if (!o.cacheable || !(await this.cacheResult(name, productType, fresh))) ctx.run.counts.notCached += 1;
     return fresh;
   }
 
@@ -554,14 +556,16 @@ export class AIVettingService {
     return map;
   }
 
-  /** Persist an analysis to the shared cache; failures are logged, not fatal. */
-  private async cacheResult(ingredientName: string, productType: ProductType, result: IngredientAnalysis): Promise<void> {
-    if (!this.analysisService) return;
+  /** Persist an analysis to the shared cache; failures are logged, not fatal. True only when the row was written. */
+  private async cacheResult(ingredientName: string, productType: ProductType, result: IngredientAnalysis): Promise<boolean> {
+    if (!this.analysisService) return false;
     try {
       await this.analysisService.upsertAnalysis(ingredientName, productType, result);
       console.debug(`Saved analysis for "${ingredientName}" (${productType})`);
+      return true;
     } catch (error) {
       console.error(`Failed to save analysis for "${ingredientName}":`, error);
+      return false;
     }
   }
 

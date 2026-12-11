@@ -126,7 +126,8 @@ describe("daily-ingest: resume queue", () => {
   it("a discovered product cut off by the deadline is parked with its progress; the unstarted one too", async () => {
     discover = async () => [food("Alpha Namkeen", "8900000000001", "Salt, Sugar"), food("Beta Namkeen", "8900000000002", "Salt, Sugar, Oil")];
     const deadline = Object.assign(new Error("Analysis deadline exceeded after 1/2 ingredients"), { deadline: true, done: 1, total: 2 });
-    const { storage, run, rows } = harness({ analyze: async () => { throw deadline; } });
+    // The first item made a fresh AI call before the deadline: a real attempt
+    const { storage, run, rows } = harness({ analyze: async (_n: unknown, _t: unknown, o: any) => { o.run.counts.fresh += 1; throw deadline; } });
     const res = await run();
     expect(res.status).toBe(200);
     expect(storage.create).not.toHaveBeenCalled();
@@ -141,7 +142,7 @@ describe("daily-ingest: resume queue", () => {
 
   it("a queued product at its last attempt is marked failed, not retried forever", async () => {
     const deadline = Object.assign(new Error("Analysis deadline exceeded after 20/32 ingredients"), { deadline: true, done: 20, total: 32 });
-    const { run, rows } = harness({ count: "1", queue: [queued("a", "Peptide Shampoo", "8900000000077", { attempts: 3, done: 16, total: 32 })], analyze: async () => { throw deadline; } });
+    const { run, rows } = harness({ count: "1", queue: [queued("a", "Peptide Shampoo", "8900000000077", { attempts: 3, done: 16, total: 32 })], analyze: async (_n: unknown, _t: unknown, o: any) => { o.run.counts.fresh += 1; throw deadline; } });
     const res = await run();
     expect(rows[0].status).toBe("failed");
     expect(decodeQueueNote(rows[0].error_message)).toMatchObject({ attempts: 4, reason: "attempts_exhausted", done: 20, total: 32 });
@@ -161,7 +162,8 @@ describe("daily-ingest: resume queue", () => {
     const { run, rows } = harness({
       count: "1",
       queue: [queued("a", "Peptide Shampoo", "8900000000077", { attempts: 1, done: 4, total: 32 })],
-      analyze: async () => {
+      analyze: async (_n: unknown, _t: unknown, o: any) => {
+        o.run.counts.fresh += 1;
         throw new AnalysisDeadlineError(11, 32);
       },
     });
@@ -169,6 +171,41 @@ describe("daily-ingest: resume queue", () => {
     expect(res.status).toBe(200);
     expect(rows[0].status).toBe("pending");
     expect(decodeQueueNote(rows[0].error_message)).toMatchObject({ attempts: 2, reason: "analysis_deadline", done: 11, total: 32 });
+  });
+
+  it("a claimed product that got no fresh AI call before the deadline is refunded, not charged an attempt", async () => {
+    const deadline = new AnalysisDeadlineError(0, 22);
+    const { run, rows } = harness({
+      count: "1",
+      queue: [queued("a", "Peptide Shampoo", "8900000000077", { attempts: 2, done: 4, total: 22 })],
+      analyze: async () => {
+        throw deadline; // started inside the reserve: zero fresh calls
+      },
+    });
+    const res = await run();
+    expect(res.status).toBe(200);
+    expect(rows[0].status).toBe("pending");
+    expect(decodeQueueNote(rows[0].error_message)).toMatchObject({ attempts: 2, reason: "not_started" });
+    expect(res.body.queue).toMatchObject({ claimed: 1, released: 1, failed: 0 });
+  });
+
+  it("the second item of a run that only got the window the first one left keeps its attempt", async () => {
+    let call = 0;
+    const { run, rows } = harness({
+      queue: [queued("a", "Kissan Ketchup", "8901030000001"), queued("b", "Peptide Shampoo", "8900000000077", { attempts: 3, done: 10, total: 30 })],
+      analyze: async (names: unknown, _t: unknown, o: any) => {
+        call++;
+        o.run.counts.fresh += 1;
+        if (call === 1) return (names as string[]).map((name) => ({ name, status: "safe", rationale: "r", sourceUrl: "https://x", confidence: 0.9 }));
+        throw new AnalysisDeadlineError(12, 30); // one fresh call in the leftover window, then out of time
+      },
+    });
+    const res = await run();
+    expect(res.status).toBe(200);
+    expect(rows.map((r) => [r.id, r.status])).toEqual([["a", "done"], ["b", "pending"]]);
+    // claimed at attempt 4 (the cap) and refunded to 3: it is not given up on
+    expect(decodeQueueNote(rows[1].error_message)).toMatchObject({ attempts: 3, reason: "not_started" });
+    expect(res.body.queue).toMatchObject({ claimed: 2, released: 1, failed: 0 });
   });
 
   it("a provider-wide rate limit refunds the attempt and leaves the rest of the run untouched", async () => {

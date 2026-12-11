@@ -120,6 +120,12 @@ describe("state after an attempt", () => {
     expect(s.note.reason).toBe("attempts_exhausted");
     expect(s.note.msg).toMatch(/gave up after 4 attempts \(last: error\)/);
   });
+  it("the give-up explanation survives the stored-note length cap", () => {
+    const last = { v: 1 as const, attempts: QUEUE_MAX_ATTEMPTS, reason: "claimed" as const, at: "" };
+    const s = nextQueueState(last, { kind: "error", msg: "e".repeat(400) }, NOW);
+    const stored = decodeQueueNote(encodeQueueNote(s.note));
+    expect(stored.msg).toMatch(/^gave up after 4 attempts \(last: error\)/);
+  });
   it("first enqueue: tried products start at 1 attempt, untried at 0", () => {
     expect(firstNote({ kind: "deadline", write: true, done: 7, total: 7 }, NOW)).toMatchObject({ attempts: 1, reason: "write_deadline" });
     expect(firstNote({ kind: "not_started" }, NOW).attempts).toBe(0);

@@ -39,13 +39,15 @@ beforeEach(() => {
   delete process.env.INGREDIENT_REFRESH_DAYS;
 });
 
-function harness(references: () => Promise<unknown>) {
+function harness(references: () => Promise<unknown>, notWritten: string[] = []) {
   const forced: boolean[] = [];
   // The forced scope is read at call time. The call also carries the run's
   // PipelineRun as { run } (the AI pipeline PR), and the loop paces between calls.
   const ai = {
-    analyzeIngredient: vi.fn(async (_name: string, _type: string, _opts?: { run?: unknown }) => {
+    analyzeIngredient: vi.fn(async (name: string, _type: string, opts?: { run?: any }) => {
       forced.push(isRefreshForced());
+      // The real service counts a fresh analysis that wrote nothing in run.counts.notCached
+      if (notWritten.indexOf(name) >= 0 && opts && opts.run) opts.run.counts.notCached += 1;
       return {};
     }),
     pace: vi.fn().mockResolvedValue(undefined),
@@ -85,6 +87,25 @@ describe("GET /api/cron/refresh-stale-ingredients: priority and force", () => {
       expect.objectContaining({
         plan: expect.objectContaining({ mode: "priority", due: { published: 1, draft: 1, unreferenced: 1 }, reuseDays: 90, refreshDays: 30 }),
       })
+    );
+  });
+
+  it("a refresh that resolved without writing is reported failed, not refreshed", async () => {
+    const { storage, run } = harness(
+      async () => [
+        { name: "Sugar", productType: "food", published: true },
+        { name: "Guar Gum", productType: "food", published: false },
+      ],
+      ["sugar"]
+    );
+    const res = await run();
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ refreshed: 1, failed: 1 });
+    expect(storage.finishIngestRun).toHaveBeenCalledWith(
+      "run-1",
+      "partial",
+      { refreshed: 1, failed: 1 },
+      expect.objectContaining({ refreshed: ["guar gum (food)"], failed: ["sugar"] })
     );
   });
 

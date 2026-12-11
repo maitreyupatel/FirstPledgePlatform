@@ -212,10 +212,18 @@ describe("daily-ingest discovery limits", () => {
       started_at: new Date(Date.now() - daysAgo * 86_400_000).toISOString(),
       detail: { discovery: { slots: [{ label: "food:en:fermented-foods:p1", outcome: "ok", eligible: 0 }] } },
     });
+    // One record, so the run is stored with its detail (a discovery that emits none keeps the legacy 2-argument record)
+    state.script = async (args) => {
+      (args[2] as (r: DiscoveryRecord) => void)(auth);
+      return [];
+    };
     const { storage, run } = harness({ recentIngestRuns: vi.fn().mockResolvedValue([dryRun(1), dryRun(2)]) });
     await run();
     expect(storage.recentIngestRuns).toHaveBeenCalledWith(40);
     expect((state.calls[0][3] as { skipLabels: string[] }).skipLabels).toEqual(["food:en:fermented-foods:p1"]);
+    // ... and the run record carries the same list
+    const finishCalls = storage.finishIngestRun.mock.calls;
+    expect(finishCalls[finishCalls.length - 1][3]).toMatchObject({ skipLabels: ["food:en:fermented-foods:p1"] });
   });
 
   it("a storage that cannot list recent runs only means no skip list", async () => {

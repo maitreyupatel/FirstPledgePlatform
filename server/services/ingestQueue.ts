@@ -215,7 +215,9 @@ export function nextQueueState(claimed: QueueNote, result: AttemptResult, nowMs:
     if (typeof claimed.total === "number") note.total = claimed.total;
   }
   if (claimed.attempts >= QUEUE_MAX_ATTEMPTS) {
-    note.msg = (note.msg ? note.msg + "; " : "") + "gave up after " + claimed.attempts + " attempts (last: " + note.reason + ")";
+    // The explanation goes FIRST: encodeQueueNote caps msg, and a long error text must not cut it off
+    const why = "gave up after " + claimed.attempts + " attempts (last: " + note.reason + ")";
+    note.msg = note.msg ? why + ": " + note.msg : why;
     note.reason = "attempts_exhausted";
     return { status: "failed", note: note };
   }

@@ -369,6 +369,8 @@ export function buildCronRouter(
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       const offProduct = item.product;
+      // Fresh AI calls the run had made before this item (see the deadline branch)
+      const freshBefore = run.counts.fresh;
       // Abort when the budget is spent (buffer before the platform kill)
       if (Date.now() - startMs > budgetMs) {
         run.stop("deadline");
@@ -480,6 +482,16 @@ export function buildCronRouter(
         const dl = err as { deadline?: unknown; write?: unknown; stopRun?: unknown } | null;
         if (dl && dl.deadline === true) {
           run.stop("deadline");
+          // The attempt was charged at claim. An item that made no fresh AI call
+          // (it started inside the reserve), or that only got what an earlier item
+          // of this run left over (CRON_PRODUCTS_PER_DAY=2), did not get a fair
+          // run: refund it like a never-started item, so a heavy product is not
+          // given up on after a few analyses. A write deadline keeps the charge
+          // (the analysis is finished and cached).
+          if (dl.write !== true && (run.counts.fresh === freshBefore || freshBefore > 0)) {
+            for (let j = i; j < items.length; j++) await settle(items[j], { kind: "not_started" });
+            break;
+          }
           const progress = deadlineProgress(err);
           await settle(item, { kind: "deadline", write: dl.write === true, done: progress.done, total: progress.total });
           for (let j = i + 1; j < items.length; j++) await settle(items[j], { kind: "not_started" });
@@ -640,8 +652,16 @@ export function buildCronRouter(
         const pt = (row.product_type || "cosmetic") as ProductType;
         // Forced: a row younger than the ingest reuse window would otherwise
         // come straight back from the cache while this run reports it renewed
+        const notCachedBefore = run.counts.notCached;
         await withForcedRefresh(() => aiVettingService.analyzeIngredient(row.ingredient_name, pt, { run }));
-        refreshed.push(`${row.ingredient_name} (${pt})`);
+        // A call that resolved without writing (provider failure on a registry-backed
+        // row, a degraded answer, a failed upsert) did not renew the row: it is not
+        // refreshed, it stays due, and the run records the failure
+        if (run.counts.notCached > notCachedBefore) {
+          failed.push(row.ingredient_name);
+        } else {
+          refreshed.push(`${row.ingredient_name} (${pt})`);
+        }
       } catch (err) {
         console.error(`[cron/refresh-stale] Failed for "${row.ingredient_name}":`, err);
         failed.push(row.ingredient_name);
