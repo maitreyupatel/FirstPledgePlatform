@@ -10,6 +10,7 @@
 
 import { describe, it, expect, vi, beforeAll } from "vitest";
 import request from "supertest";
+import { TEST_ADMIN_API_KEY } from "../fixtures/adminKey";
 import {
   productCreateSchema,
   productUpdateSchema,
@@ -145,14 +146,16 @@ beforeAll(async () => {
   process.env.NODE_ENV = "production";
   process.env.SUPABASE_URL = "https://example.supabase.co";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "service-key";
-  process.env.ADMIN_API_KEY = "test-admin-key";
-  delete process.env.SUPABASE_ANON_KEY; // force API-key auth path
+  process.env.ADMIN_API_KEY = TEST_ADMIN_API_KEY;
+  // Force the API-key auth path: no public key under either name
+  process.env.SUPABASE_ANON_KEY = "";
+  process.env.SUPABASE_PUBLISHABLE_KEY = "";
 
   vi.resetModules();
   ({ default: app } = await import("../../server/index.js"));
 });
 
-const auth = { Authorization: "Bearer test-admin-key" };
+const auth = { Authorization: `Bearer ${TEST_ADMIN_API_KEY}` };
 
 describe("POST /api/products — boundary validation", () => {
   it("rejects an invalid overallStatus with 400 and never reaches storage", async () => {

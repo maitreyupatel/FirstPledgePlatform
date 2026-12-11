@@ -90,8 +90,8 @@ function setup(opts: SetupOpts = {}) {
       }));
     }),
   };
+  // No app-wide parser, as in server/index.ts: the router parses its own body
   const app = express();
-  app.use(express.json());
   app.use("/api/admin", buildAdminReingestRouter(ai as any, () => storage as any));
   const post = (body: unknown) => request(app).post("/api/admin/products/p1/reingest").send(body as object);
   return { post, storage, ai };
@@ -265,5 +265,25 @@ describe("POST /api/admin/products/:id/reingest", () => {
     expect((await post({ ingredientsText: "12, 34" })).status).toBe(422);
     const missing = setup({ product: null });
     expect((await missing.post({ ingredientsText: MOUNTAIN_DEW })).status).toBe(404);
+  });
+
+  it("storage that cannot initialise is a 503, never an unhandled rejection (security hardening 2026-12)", async () => {
+    const ai = { analyzeIngredients: vi.fn() };
+    const app = express();
+    app.use(
+      "/api/admin",
+      buildAdminReingestRouter(ai as any, () => {
+        throw new Error("Missing required Supabase environment variables");
+      }),
+    );
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await request(app).post("/api/admin/products/p1/reingest").send({ ingredientsText: MOUNTAIN_DEW });
+      expect(res.status).toBe(503);
+      expect(res.body).toEqual({ error: "Storage unavailable" });
+      expect(ai.analyzeIngredients).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

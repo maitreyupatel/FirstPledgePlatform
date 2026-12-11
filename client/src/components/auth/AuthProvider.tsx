@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import { User, Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
+import { isSupabaseConfigured } from "@/lib/supabaseConfig";
 
 interface AuthContextType {
   user: User | null;
@@ -9,7 +10,6 @@ interface AuthContextType {
   role: string | null;
   roleLoading: boolean;
   signIn: (email: string, password: string) => Promise<{ error: any }>;
-  signUp: (email: string, password: string) => Promise<{ error: any }>;
   signOut: () => Promise<void>;
   resetPassword: (email: string) => Promise<{ error: any }>;
 }
@@ -23,11 +23,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<{ userId: string; role: string | null } | null>(null);
 
   useEffect(() => {
-    const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-    const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
-
     // Skip auth initialization if Supabase is not configured
-    if (!supabaseUrl || !supabaseAnonKey) {
+    if (!isSupabaseConfigured) {
       setLoading(false);
       setUser(null);
       setSession(null);
@@ -103,13 +100,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return { error };
   };
 
-  const signUp = async (email: string, password: string) => {
-    const { error } = await supabase.auth.signUp({
-      email,
-      password,
-    });
-    return { error };
-  };
+  // No self-registration: admin accounts are created server-side
+  // (npm run create:admin). The real control is the Supabase project
+  // setting that disables new sign-ups; this context just never offers one.
 
   const signOut = async () => {
     await supabase.auth.signOut();
@@ -134,7 +127,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         role,
         roleLoading,
         signIn,
-        signUp,
         signOut,
         resetPassword,
       }}

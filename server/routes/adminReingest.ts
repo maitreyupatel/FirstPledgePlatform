@@ -28,6 +28,7 @@ import type { AIVettingService } from "../services/aiVettingService";
 import type { SupabaseStorage } from "../storage/supabaseStorage";
 import type { Product } from "@shared/types";
 import { requireAuth } from "../middleware/auth";
+import { jsonText } from "../middleware/jsonBody";
 import { parseIngredients, looksGarbledIngredientName } from "../utils/ingredientParser";
 import { barcodeFromImageUrl } from "../utils/offBarcode";
 import { evaluatePublishGate, ingredientInputsFromAnalyses } from "../services/publishGate";
@@ -63,7 +64,8 @@ export function buildAdminReingestRouter(
 ): Router {
   const router = Router();
 
-  router.post("/products/:id/reingest", requireAuth, async (req: Request, res: Response) => {
+  // The body is parsed only after requireAuth (middleware/jsonBody.ts)
+  router.post("/products/:id/reingest", requireAuth, jsonText, async (req: Request, res: Response) => {
     if (!aiVettingService) {
       res.status(503).json({ error: "AI vetting service not available" });
       return;
@@ -74,7 +76,16 @@ export function buildAdminReingestRouter(
       return;
     }
     const { ingredientsText, apply, hold } = parsed.data;
-    const storage = getStorage();
+    // getStorage() throws when storage cannot initialise; outside a try that
+    // is an unhandled rejection of this async handler, i.e. a process crash
+    let storage: SupabaseStorage;
+    try {
+      storage = getStorage();
+    } catch (err) {
+      console.error("reingest: storage unavailable:", err instanceof Error ? err.message : err);
+      res.status(503).json({ error: "Storage unavailable" });
+      return;
+    }
 
     const product = await storage.getById(req.params.id, { includeUnpublished: true }).catch(() => null);
     if (!product) {

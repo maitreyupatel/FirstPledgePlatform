@@ -8,10 +8,11 @@ export default function LoginForm() {
   const [email, setEmail]       = useState("");
   const [password, setPassword] = useState("");
   const [showPw, setShowPw]     = useState(false);
-  const [isSignUp, setIsSignUp] = useState(false);
   const [loading, setLoading]   = useState(false);
 
-  const { signIn, signUp, user, loading: authLoading } = useAuth();
+  // Sign-in only: admin accounts are created by an administrator
+  // (npm run create:admin), never self-registered from this page.
+  const { signIn, user, loading: authLoading } = useAuth();
   const { toast }      = useToast();
   const [, setLocation] = useLocation();
 
@@ -24,15 +25,13 @@ export default function LoginForm() {
     e.preventDefault();
     setLoading(true);
     try {
-      const { error } = isSignUp
-        ? await signUp(email, password)
-        : await signIn(email, password);
+      const { error } = await signIn(email, password);
 
       if (error) {
-        toast({ title: isSignUp ? "Sign up failed" : "Login failed", description: error.message, variant: "destructive" });
+        toast({ title: "Login failed", description: error.message, variant: "destructive" });
       } else {
-        toast({ title: isSignUp ? "Account created" : "Welcome back!", description: isSignUp ? "Check your email to verify." : "" });
-        if (!isSignUp) setLocation("/admin", { replace: true });
+        toast({ title: "Welcome back!" });
+        setLocation("/admin", { replace: true });
       }
     } catch (err: any) {
       toast({ title: "Error", description: err.message || "Unexpected error", variant: "destructive" });
@@ -126,10 +125,10 @@ export default function LoginForm() {
             className="font-display"
             style={{ fontSize: "var(--text-xl)", fontWeight: 700, letterSpacing: "-0.025em", marginBottom: "0.375rem" }}
           >
-            {isSignUp ? "Create Account" : "Admin Login"}
+            Admin Login
           </h1>
           <p style={{ fontFamily: "var(--font-body)", fontSize: "var(--text-sm)", color: "var(--fp-text-muted)" }}>
-            {isSignUp ? "Sign up for platform access" : "Enter your credentials to access the admin panel"}
+            Enter your credentials to access the admin panel
           </p>
         </div>
 
@@ -248,30 +247,22 @@ export default function LoginForm() {
               cursor: loading ? "not-allowed" : "pointer",
             }}
           >
-            {loading ? "Please wait…" : isSignUp ? "Create Account" : "Sign In"}
+            {loading ? "Please wait…" : "Sign In"}
           </button>
         </form>
 
-        {/* Toggle sign-in / sign-up */}
-        <div style={{ textAlign: "center", borderTop: "1px solid var(--fp-glass-border)", paddingTop: "1.25rem" }}>
-          <button
-            type="button"
-            onClick={() => setIsSignUp(!isSignUp)}
-            style={{
-              background: "none",
-              border: "none",
-              cursor: "pointer",
-              fontFamily: "var(--font-body)",
-              fontSize: "var(--text-sm)",
-              color: "var(--fp-text-muted)",
-              transition: "color var(--dur-fast) var(--ease-out)",
-            }}
-            onMouseEnter={(e) => ((e.currentTarget as HTMLElement).style.color = "var(--fp-teal-bright)")}
-            onMouseLeave={(e) => ((e.currentTarget as HTMLElement).style.color = "var(--fp-text-muted)")}
-          >
-            {isSignUp ? "Already have an account? Sign in" : "Need an account? Sign up"}
-          </button>
-        </div>
+        <p
+          style={{
+            textAlign: "center",
+            borderTop: "1px solid var(--fp-glass-border)",
+            paddingTop: "1.25rem",
+            fontFamily: "var(--font-body)",
+            fontSize: "var(--text-sm)",
+            color: "var(--fp-text-muted)",
+          }}
+        >
+          Admin accounts are created by an administrator.
+        </p>
       </div>
     </div>
   );
