@@ -483,7 +483,6 @@ describe("batch analysis (BATCH_ANALYSIS=true)", () => {
 describe("FoodSafetyService is registry-only (the F1 trap)", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
-    delete process.env.COMPOUND_RESEARCH;
   });
 
   it("never searches the web, whatever keys it is handed", async () => {
@@ -498,11 +497,11 @@ describe("FoodSafetyService is registry-only (the F1 trap)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("AIVettingService wires it key-less even with Google keys configured and Compound switched off", async () => {
-    // Compound's mere existence used to keep it registry-only. Without
-    // Compound the keys were handed over, and its own CSE fallback reported
-    // found=true, which made the vetting service skip ResearchService.
-    process.env.COMPOUND_RESEARCH = "false";
+  it("AIVettingService wires it key-less even with Google keys configured", async () => {
+    // The Compound path's mere existence used to keep it registry-only. With
+    // that path gone the keys would have been handed over, and its own CSE
+    // fallback would have reported found=true, which makes the vetting
+    // service skip ResearchService.
     const { service, fetchMock } = buildKeyedService(true);
 
     const data = await (service as any).foodSafetyService.lookupFoodIngredient("mystery himalayan herb");

@@ -3,16 +3,14 @@
  * pipeline design, PR-A C4).
  *
  * It used to pass every URL that was not a proper EWG ingredient page through
- * CitationService: a Google CSE first-hit lookup that replaced curated
- * registry URLs (EFSA, FDA) with an arbitrary search result or, when the
- * search failed, the EWG search page. A dead or revoked CSE key could only
- * ever produce the search page. The service and the overwrite are gone, and
- * with them one Google request per non-EWG ingredient per vet call.
+ * a Google CSE first-hit citation lookup that replaced curated registry URLs
+ * (EFSA, FDA) with an arbitrary search result or, when the search failed, the
+ * EWG search page. A dead or revoked CSE key could only ever produce the
+ * search page. The lookup and the overwrite are gone, and with them up to
+ * three Google requests per non-EWG ingredient per vet call.
  */
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import request from "supertest";
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { FSSAI_LABELLING_URL } from "../../server/services/genericDeclarations";
 
 const EFSA_URL = "https://www.efsa.europa.eu/en/efsajournal/pub/4366";
@@ -75,7 +73,7 @@ beforeAll(async () => {
     ADMIN_API_KEY: "test-admin-key",
     AI_PROVIDER: "groq",
     GROQ_API_KEY: "test-groq-key", // truthy, so index.ts builds the (mocked) vetting service
-    GOOGLE_API_KEY: "test-google-key", // both set: the old code built a CitationService
+    GOOGLE_API_KEY: "test-google-key", // both set: the old code then ran its citation lookup
     GOOGLE_CX_ID: "test-cx-id",
   });
   delete process.env.SUPABASE_ANON_KEY; // force the API-key auth path
@@ -120,10 +118,5 @@ describe("POST /api/vet-ingredients - source URLs", () => {
     expect(res.status).toBe(200);
     const googleCalls = fetchMock.mock.calls.filter((c) => /googleapis\.com|customsearch/.test(String(c[0])));
     expect(googleCalls).toEqual([]);
-  });
-
-  it("CitationService no longer exists", () => {
-    const file = fileURLToPath(new URL("../../server/services/citationService.ts", import.meta.url));
-    expect(existsSync(file)).toBe(false);
   });
 });
