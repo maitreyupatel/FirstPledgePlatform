@@ -579,6 +579,15 @@ export class AIVettingService {
   })();
 
   /**
+   * One pacing pause (AI_CALL_DELAY_MS). The weekly refresh cron analyzes one
+   * ingredient per call, so it never passes through the pacing inside
+   * analyzeIngredients and calls this between its refreshes instead.
+   */
+  async pace(): Promise<void> {
+    if (this.callDelayMs > 0) await this.sleep(this.callDelayMs);
+  }
+
+  /**
    * Time a fresh analysis may still need once it starts: the research
    * lookups, one model call, a bounded retry. 15s was less than one
    * 20s pacing pause, so production runs ended seconds from Vercel's 300s

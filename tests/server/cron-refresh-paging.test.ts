@@ -49,7 +49,8 @@ describe("GET /api/cron/refresh-stale-ingredients", () => {
       SUPABASE_SERVICE_ROLE_KEY: "test-key",
       CRON_BUDGET_MS: "280000", // production value: fetchLimit 11, page 33
     });
-    const ai = { analyzeIngredient: vi.fn().mockResolvedValue({}) };
+    // pace(): the refresh now spaces its AI calls (cron-pipeline-telemetry.test.ts)
+    const ai = { analyzeIngredient: vi.fn().mockResolvedValue({}), pace: vi.fn().mockResolvedValue(undefined) };
     const getStorage = () => {
       throw new Error("no storage in this test"); // telemetry is fail-open
     };
@@ -64,6 +65,7 @@ describe("GET /api/cron/refresh-stale-ingredients", () => {
     expect(res.status).toBe(200);
     expect(res.body.refreshed).toBe(3);
     expect(ai.analyzeIngredient.mock.calls.map((c) => c[0])).toEqual(["sugar", "ins 211", "glycerin"]);
+    expect(ai.pace).toHaveBeenCalledTimes(2); // between the three refreshes, not before the first
     expect(rangeCalls.length).toBeLessThanOrEqual(10); // bounded paging
   });
 });
