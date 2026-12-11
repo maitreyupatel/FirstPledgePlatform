@@ -7,7 +7,6 @@ import type { AIProvider } from "./aiProvider";
 import { GeminiProvider } from "./providers/geminiProvider";
 import { OpenAIProvider } from "./providers/openaiProvider";
 import { GroqProvider } from "./providers/groqProvider";
-import { CompoundResearchService } from "./providers/compoundResearchService";
 import { parseAdditiveCode } from "../utils/additiveCode";
 import { analysisCacheKey } from "../utils/cacheKey";
 import { looksGarbledIngredientName } from "../utils/ingredientParser";
@@ -46,7 +45,6 @@ export class AIVettingService {
   private foodSafetyService: FoodSafetyService;
   private researchService?: ResearchService;
   private analysisService?: IngredientAnalysisService;
-  private compoundService?: CompoundResearchService;
   private providerType: string;
 
   constructor(
@@ -84,20 +82,11 @@ export class AIVettingService {
 
     this.ewgService = new EWGService();
 
-    // Search-grounded analysis + verification via Groq Compound (same key).
-    // Used for ingredients unknown to EWG/the additive registry, and as a
-    // second opinion on banned/low-confidence verdicts.
-    if (providerType === "groq" && apiKey && CompoundResearchService.isEnabled()) {
-      this.compoundService = new CompoundResearchService(apiKey);
-      console.log("✅ Compound research enabled (search-grounded analysis, FSSAI-pinned)");
-    }
-
-    // When Compound handles research, keep FoodSafetyService registry-only —
-    // its internal Google CSE fallback is redundant there and sits outside
-    // the ResearchService quota tracker.
-    this.foodSafetyService = this.compoundService
-      ? new FoodSafetyService()
-      : new FoodSafetyService(googleApiKey, googleCxId);
+    // Always registry-only: the additive registry is the only authority for a
+    // food status. Its former Google CSE fallback reported found=true for any
+    // search hit, which made analyzeFoodIngredient skip ResearchService (the
+    // quota-tracked search), so it was deleted rather than left switchable.
+    this.foodSafetyService = new FoodSafetyService();
 
     if (googleApiKey && googleCxId) {
       this.researchService = new ResearchService(googleApiKey, googleCxId);
@@ -206,35 +195,6 @@ export class AIVettingService {
     // Step 1: E-number/INS lookup or regulatory database search
     const foodData = await this.foodSafetyService.lookupFoodIngredient(ingredientName);
 
-    // Grounded path: no authoritative registry status → one search-grounded
-    // Compound call (FSSAI-pinned) replaces the research + blind-AI two-step.
-    // Falls through to the standard path on any failure. Gated on the STATUS,
-    // not just `found` — a research hit without a status is context, not
-    // authority.
-    if (!foodData.status && this.compoundService) {
-      try {
-        const grounded = await this.compoundService.analyzeWithSearch(ingredientName, productType);
-        let result: IngredientAnalysis = {
-          name: ingredientName,
-          status: grounded.status,
-          rationale: grounded.rationale,
-          description: grounded.description,
-          edgeCases: grounded.edgeCases,
-          sourceUrl: `https://fdc.nal.usda.gov/food-search?query=${encodeURIComponent(ingredientName)}`,
-          confidence: grounded.confidence,
-          ewgScore: null,
-          productType,
-        };
-        // Grounded verdicts still pass the banned/low-confidence gate — one
-        // more independent sample before anything alarming can publish.
-        result = await this.applyVerification(result);
-        await this.cacheResult(ingredientName, productType, result);
-        return result;
-      } catch (error) {
-        console.warn(`Compound research failed for "${ingredientName}" — using standard path:`, error instanceof Error ? error.message : error);
-      }
-    }
-
     // Step 2: Research fallback (FSSAI/FDA/PubMed targeted) — only if food service found nothing
     let researchSources: ResearchResult[] = [];
     if (!foodData.found && this.researchService) {
@@ -278,7 +238,7 @@ export class AIVettingService {
     const finalStatus: SafetyStatus = foodData.status || aiAnalysis.status || "caution";
     const sourceUrl = foodData.url || `https://fdc.nal.usda.gov/food-search?query=${encodeURIComponent(ingredientName)}`;
 
-    let result: IngredientAnalysis = {
+    const result: IngredientAnalysis = {
       name: ingredientName,
       status: finalStatus,
       rationale: aiAnalysis.rationale || this.buildFoodRationale(ingredientName, foodData, finalStatus),
@@ -287,18 +247,12 @@ export class AIVettingService {
       sourceUrl,
       // 0.85 only for an authoritative registry status; a research hit
       // without a status must not inflate a blind AI verdict past the
-      // publish (0.7) and verification (0.6) gates.
+      // publish (0.7) gate.
       confidence: foodData.status ? 0.85 : (aiAnalysis.confidence || 0.5),
       ewgScore: null, // EWG score is not applicable for food ingredients
       productType,
       researchSources: researchSources.length > 0 ? researchSources : undefined,
     };
-
-    // Verification gate applies only to AI-derived verdicts (registry status
-    // is authoritative and skips it)
-    if (!foodData.status) {
-      result = await this.applyVerification(result);
-    }
 
     // Step 5: Cache result with (ingredient_name, product_type) composite key
     await this.cacheResult(ingredientName, productType, result);
@@ -316,32 +270,6 @@ export class AIVettingService {
     }
 
     const ewgDataUnavailable = !ewgData.found || ewgData.score === null;
-
-    // Grounded path: unknown to EWG → one search-grounded Compound call
-    // replaces the research + blind-AI two-step. Falls through on failure.
-    if (ewgDataUnavailable && this.compoundService) {
-      try {
-        const grounded = await this.compoundService.analyzeWithSearch(ingredientName, productType);
-        let result: IngredientAnalysis = {
-          name: ingredientName,
-          status: grounded.status,
-          rationale: grounded.rationale,
-          description: grounded.description,
-          edgeCases: grounded.edgeCases,
-          sourceUrl: ewgData.url,
-          confidence: grounded.confidence,
-          ewgScore: ewgData.score,
-          productType,
-          suggestedMatches: ewgData.suggestedMatches,
-        };
-        // Grounded verdicts still pass the banned/low-confidence gate
-        result = await this.applyVerification(result);
-        await this.cacheResult(ingredientName, productType, result);
-        return result;
-      } catch (error) {
-        console.warn(`Compound research failed for "${ingredientName}" — using standard path:`, error instanceof Error ? error.message : error);
-      }
-    }
 
     // Step 2: Research fallback — only when EWG has no data
     let researchSources: ResearchResult[] = [];
@@ -371,7 +299,7 @@ export class AIVettingService {
     // Step 4: Prefer EWG status if available
     const finalStatus: SafetyStatus = status || aiAnalysis.status || "caution";
 
-    let result: IngredientAnalysis = {
+    const result: IngredientAnalysis = {
       name: ingredientName,
       status: finalStatus,
       rationale: aiAnalysis.rationale || this.buildRationaleFromEWG(ewgData, finalStatus),
@@ -380,20 +308,14 @@ export class AIVettingService {
       sourceUrl: ewgData.url,
       // High confidence only when a usable EWG score backs the verdict —
       // found-but-scoreless must NOT inflate a blind AI verdict to 0.9, or it
-      // skips the verification gate and sails past the publish gates (the
-      // food path and the batch path already key on authoritative status).
+      // sails past the publish gates (the food path and the batch path
+      // already key on authoritative status).
       confidence: status ? 0.9 : (aiAnalysis.confidence || 0.5),
       ewgScore: ewgData.score,
       productType,
       researchSources: researchSources.length > 0 ? researchSources : undefined,
       suggestedMatches: ewgData.suggestedMatches,
     };
-
-    // Verification gate applies only to AI-derived verdicts (an EWG-derived
-    // status is authoritative and skips it)
-    if (!status) {
-      result = await this.applyVerification(result);
-    }
 
     // Step 5: Cache result
     await this.cacheResult(ingredientName, productType, result);
@@ -403,8 +325,8 @@ export class AIVettingService {
   /**
    * Batch path: enrich each uncached ingredient with local authoritative data
    * (additive registry for food, EWG for cosmetic), analyze all of them in one
-   * provider call, apply the same status-precedence and verification rules as
-   * the sequential path, cache, and return a map keyed by normalized name.
+   * provider call, apply the same status-precedence rules as the sequential
+   * path, cache, and return a map keyed by normalized name.
    * Throws on any failure — the caller falls back to sequential analysis.
    */
   private async analyzeUncachedBatch(names: string[], productType: ProductType): Promise<Map<string, IngredientAnalysis>> {
@@ -453,7 +375,7 @@ export class AIVettingService {
           ? EWGService.getStatusFromScore(item.ewgData.score) || null
           : null;
 
-      let result: IngredientAnalysis = {
+      const result: IngredientAnalysis = {
         name: item.name,
         status: authoritativeStatus || a.status,
         rationale: a.rationale,
@@ -467,9 +389,6 @@ export class AIVettingService {
         productType,
       };
 
-      if (!authoritativeStatus) {
-        result = await this.applyVerification(result);
-      }
       await this.cacheResult(item.name, productType, result);
 
       map.set(item.key, result);
@@ -488,39 +407,6 @@ export class AIVettingService {
     }
   }
 
-  /**
-   * Second-opinion gate: fresh AI-derived verdicts that are "banned" or
-   * low-confidence get one independent search-grounded review before they
-   * can be cached or published. Agreement raises confidence; disagreement
-   * takes the more severe status, caps confidence below the publish gate,
-   * and flags the ingredient for manual review.
-   */
-  private async applyVerification(result: IngredientAnalysis): Promise<IngredientAnalysis> {
-    if (!this.compoundService) return result;
-    if (result.status !== "banned" && result.confidence >= 0.6) return result;
-
-    try {
-      const second = await this.compoundService.analyzeWithSearch(result.name, result.productType ?? "cosmetic");
-
-      if (second.status === result.status) {
-        return { ...result, confidence: Math.max(result.confidence, Math.min(second.confidence, 0.9)) };
-      }
-
-      const severity: Record<SafetyStatus, number> = { safe: 0, caution: 1, banned: 2 };
-      const conservative = severity[second.status] > severity[result.status] ? second.status : result.status;
-      console.warn(`Verification disagreement for "${result.name}": primary=${result.status}, grounded=${second.status} → keeping "${conservative}"`);
-      return {
-        ...result,
-        status: conservative,
-        confidence: Math.min(result.confidence, second.confidence, 0.5),
-        edgeCases: `${result.edgeCases} [Independent search-grounded review returned "${second.status}" — flagged for manual review.]`.trim(),
-      };
-    } catch (error) {
-      console.warn(`Verification pass failed for "${result.name}" — keeping primary verdict:`, error instanceof Error ? error.message : error);
-      return result;
-    }
-  }
-
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
@@ -536,8 +422,8 @@ export class AIVettingService {
   })();
 
   /**
-   * Time a fresh analysis may still need once it starts: search-grounded
-   * research, the verification pass, a bounded retry. 15s was less than one
+   * Time a fresh analysis may still need once it starts: the research
+   * lookups, one model call, a bounded retry. 15s was less than one
    * 20s pacing pause, so production runs ended seconds from Vercel's 300s
    * kill (post-merge review 2026-09-26).
    */

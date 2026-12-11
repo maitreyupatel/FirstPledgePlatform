@@ -1,8 +1,9 @@
 /**
  * Food Safety Service
- * Looks up food ingredient safety using:
- *   1. Static E-number registry (EU/FDA classifications for common additives)
- *   2. Google Custom Search targeting FDA GRAS, EFSA, USDA FoodData Central
+ * Looks up food ingredient safety in the static E-number / INS registry
+ * (EU/FDA classifications for common additives). Registry-only by design: it
+ * never searches the web, so it cannot report an unverified hit as found
+ * (that used to make the vetting service skip ResearchService).
  *
  * Used for "food" and "supplement" product types — NOT for cosmetics (use EWG instead).
  */
@@ -12,7 +13,7 @@ import { extractAdditiveCode } from "../utils/additiveCode";
 export interface FoodSafetyData {
   found: boolean;
   status: "safe" | "caution" | "banned" | null;
-  source: "e-number" | "gras-research" | "efsa-research" | "usda-research" | "not-found";
+  source: "e-number" | "not-found";
   url: string;
   concerns: string[];
   regulatoryNotes?: string;
@@ -31,11 +32,6 @@ interface ENumberEntry {
 }
 
 export class FoodSafetyService {
-  private googleApiKey?: string;
-  private googleCxId?: string;
-  private consecutiveErrors = 0;
-  private readonly maxConsecutiveErrors = 3;
-
   // E-number registry: covers high-frequency food additives with known risk profiles.
   // Source: EU Regulation (EC) No 1333/2008, FDA 21 CFR, EFSA opinions.
   // Status rationale: "safe" = FDA GRAS / EFSA approved with no ADI concerns;
@@ -179,11 +175,6 @@ export class FoodSafetyService {
     "e635": { name: "Disodium 5'-Ribonucleotides", status: "safe", category: "Flavour Enhancer", url: "https://apps.who.int/food-additives-contaminants-jecfa-database/Home/Chemical/4140", concerns: ["people with gout may wish to limit — metabolised to uric acid (additive intake is small vs dietary purines)"], regulatoryNotes: "FDA permits its components (disodium guanylate 21 CFR 172.530, disodium inosinate 21 CFR 172.535); FSSAI-permitted (INS 635); JECFA ADI not specified; EU authorised; EFSA re-evaluation (E626-635) pending" },
   };
 
-  constructor(googleApiKey?: string, googleCxId?: string) {
-    this.googleApiKey = googleApiKey;
-    this.googleCxId = googleCxId;
-  }
-
   /**
    * Verified identity for an additive code ("415" → "Xanthan Gum"), from the
    * static registry only — synchronous, never a network search.
@@ -224,11 +215,8 @@ export class FoodSafetyService {
       };
     }
 
-    // Fall back to Google Custom Search (FDA/EFSA/USDA)
-    if (this.googleApiKey && this.googleCxId && this.consecutiveErrors < this.maxConsecutiveErrors) {
-      return this.researchFoodIngredient(ingredientName);
-    }
-
+    // Not in the registry: the status comes from the AI provider and the context
+    // from ResearchService. This service never searches the web.
     return { found: false, status: null, source: "not-found", url: "", concerns: [] };
   }
 
@@ -285,66 +273,5 @@ export class FoodSafetyService {
       .split(/[\s,&\-]+/)
       .filter(Boolean)
       .every((token) => FoodSafetyService.FILLER_TOKEN.test(token));
-  }
-
-  private async researchFoodIngredient(ingredientName: string): Promise<FoodSafetyData> {
-    // Try FDA first (highest authority for food safety)
-    const fdaResult = await this.searchSource(
-      `site:fda.gov "${ingredientName}" food safety GRAS`,
-      "gras-research"
-    );
-    if (fdaResult) return fdaResult;
-
-    // Then EFSA
-    const efsaResult = await this.searchSource(
-      `site:efsa.europa.eu "${ingredientName}" food additive`,
-      "efsa-research"
-    );
-    if (efsaResult) return efsaResult;
-
-    // Then USDA FoodData Central
-    const usdaResult = await this.searchSource(
-      `site:fdc.nal.usda.gov "${ingredientName}"`,
-      "usda-research"
-    );
-    if (usdaResult) return usdaResult;
-
-    return { found: false, status: null, source: "not-found", url: "", concerns: [] };
-  }
-
-  private async searchSource(
-    query: string,
-    source: FoodSafetyData["source"]
-  ): Promise<FoodSafetyData | null> {
-    if (!this.googleApiKey || !this.googleCxId) return null;
-
-    try {
-      const url = `https://www.googleapis.com/customsearch/v1?key=${this.googleApiKey}&cx=${this.googleCxId}&q=${encodeURIComponent(query)}&num=1`;
-      const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
-
-      if (!response.ok) {
-        if (response.status === 429 || response.status === 403) this.consecutiveErrors++;
-        return null;
-      }
-
-      const data = await response.json();
-      this.consecutiveErrors = 0;
-
-      if (data.items && data.items.length > 0) {
-        const item = data.items[0];
-        return {
-          found: true,
-          status: null, // AI will determine status from context
-          source,
-          url: item.link,
-          concerns: [],
-          regulatoryNotes: item.snippet,
-        };
-      }
-    } catch {
-      // Network error or timeout — silently skip
-    }
-
-    return null;
   }
 }
