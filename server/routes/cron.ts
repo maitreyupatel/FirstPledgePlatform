@@ -7,13 +7,24 @@
 
 import { Router, Request, Response } from "express";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { OpenFoodFactsService } from "../services/openFoodFactsService";
+import { OpenFoodFactsService, type OFFProduct } from "../services/openFoodFactsService";
+import { offServiceOptionsFromEnv, type DiscoveryRecord } from "../services/offHttp";
 import { AIVettingService } from "../services/aiVettingService";
 import { SupabaseStorage } from "../storage/supabaseStorage";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { parseIngredients } from "../utils/ingredientParser";
 import { brandKey } from "../utils/nameSimilarity";
-import { ingestOutcome, ingestTriggerOf, type IngestJob } from "../services/ingestTelemetry";
+import {
+  ingestOutcome,
+  ingestTriggerOf,
+  type IngestJob,
+  summarizeDiscovery,
+  dailyRunOutcome,
+  buildRunSummary,
+  exhaustedSlotLabels,
+  type DiscoverySummary,
+  type QueueRunCounts,
+} from "../services/ingestTelemetry";
 import { evaluatePublishGate, ingredientInputsFromAnalyses } from "../services/publishGate";
 import { analysisCacheKey } from "../utils/cacheKey";
 import { genericDeclarationVerdict } from "../services/genericDeclarations";
@@ -95,7 +106,7 @@ export function buildCronRouter(
   getStorage: () => SupabaseStorage
 ): Router {
   const router = Router();
-  const offService = new OpenFoodFactsService();
+  const offService = new OpenFoodFactsService(offServiceOptionsFromEnv(process.env));
 
   // Run telemetry is fail-open end to end: not even a storage that cannot
   // initialise (missing env) may break or hang a cron response.
@@ -154,8 +165,33 @@ export function buildCronRouter(
     // Prevent multiple products from the same brand in a single run (e.g. 3 Coca-Cola variants)
     const brandsAddedThisRun = new Set<string>();
 
-    let products;
+    let products: OFFProduct[] = [];
     let dedupErrors = 0;
+    // What each search answered (ingest_runs.detail.discovery): a throttled day
+    // must never be recorded as an empty catalog.
+    const discoveryRecords: DiscoveryRecord[] = [];
+    let discoveryError: string | undefined;
+    // Search pages that were dry in their last two runs are not searched again
+    // for two weeks (read-only; any error just means no skip list).
+    let skipLabels: string[] = [];
+    try {
+      const recent = (await getStorage().recentIngestRuns(40)) as Array<{
+        job?: string;
+        started_at?: string;
+        detail?: { discovery?: DiscoverySummary } | null;
+      }>;
+      skipLabels = exhaustedSlotLabels(
+        recent
+          .filter((r) => r.job === "daily-ingest" && typeof r.started_at === "string")
+          .map((r) => ({ startedAt: r.started_at as string, discovery: (r.detail && r.detail.discovery) || null })),
+        Date.now()
+      );
+    } catch (_err) {
+      /* no skip list: every planned slot is searched */
+    }
+    // Discovery shares the run budget but is capped, so search trouble never
+    // starves the AI work: 56 s of the 280 s production budget (15 s of 50 s).
+    const discoveryDeadline = startMs + Math.min(60_000, Math.max(15_000, Math.floor(budgetMs / 5)));
     try {
       // checkExists: exact match first, then near-duplicate (spelling
       // variant / word order) so the catalog never collects the same product
@@ -174,25 +210,52 @@ export function buildCronRouter(
           console.warn(`[cron/daily-ingest] duplicate check failed for "${name}" — skipping:`, err instanceof Error ? err.message : err);
           return true;
         }
-      });
+      },
+      (record) => {
+        discoveryRecords.push(record);
+      },
+      { deadlineAt: discoveryDeadline, skipLabels: skipLabels });
     } catch (err) {
+      // Not an immediate stop: the verdict below decides, so a thrown search
+      // is recorded with the same evidence as an unanswered one.
       console.error("[cron/daily-ingest] OFF fetch failed:", err);
-      await finishRun(runId, "error", {}, { error: String(err) });
-      res.status(502).json({ error: "Failed to fetch from Open Food Facts", detail: String(err) });
-      return;
+      discoveryError = String(err);
     }
+    const discovery: DiscoverySummary = summarizeDiscovery(discoveryRecords);
+    const queueCounts: QueueRunCounts = { claimed: 0, enqueued: 0, released: 0, failed: 0 };
 
     console.log(`[cron/daily-ingest] OFF returned ${products.length} products`);
 
     if (products.length === 0) {
-      // Candidates skipped because the DB could not be read is an error, not
-      // a dry day — it must not pass the health watch silently
-      if (dedupErrors > 0) {
-        await finishRun(runId, "error", {}, { error: `${dedupErrors} duplicate check(s) failed; candidates skipped` });
-        res.status(502).json({ error: "Duplicate checks failed", dedupErrors });
+      // Nothing to ingest. It is a dry day (no_candidates) only when every
+      // search was ANSWERED. Candidates skipped because the DB could not be
+      // read, a search that threw, or searches throttled or unanswered all
+      // leave the supply unknown: an error, which must not pass the health
+      // watch silently.
+      const verdict = dailyRunOutcome({ counts: {}, candidates: 0, discovery: discovery, dedupErrors: dedupErrors, discoveryError: discoveryError });
+      if (verdict.outcome === "error") {
+        await finishRun(runId, "error", {}, {
+          error: verdict.message,
+          discovery: discovery,
+          summary: buildRunSummary(discovery, 0, queueCounts, discoveryError),
+          skipLabels: skipLabels,
+        });
+        if (discoveryError) res.status(502).json({ error: "Failed to fetch from Open Food Facts", detail: discoveryError });
+        else if (dedupErrors > 0) res.status(502).json({ error: "Duplicate checks failed", dedupErrors });
+        else res.status(502).json({ error: "Open Food Facts discovery failed", detail: verdict.message });
         return;
       }
-      await finishRun(runId, "no_candidates");
+      // A discovery that emitted no records at all (a mocked or older
+      // service) keeps the exact old record.
+      if (discovery.records === 0) {
+        await finishRun(runId, "no_candidates");
+      } else {
+        await finishRun(runId, "no_candidates", {}, {
+          discovery: discovery,
+          summary: buildRunSummary(discovery, 0, queueCounts),
+          skipLabels: skipLabels,
+        });
+      }
       res.json({ ingested: 0, results: [], message: "No usable products from OFF" });
       return;
     }
@@ -308,7 +371,15 @@ export function buildCronRouter(
       // e.g. a product abandoned at the deadline — invisible before this log
       failed: results.filter((r) => r.status === "error").length,
     };
-    await finishRun(runId, ingestOutcome(counts), counts, { results, elapsed_s: Number(totalElapsed) });
+    const verdict = dailyRunOutcome({ counts: counts, candidates: products.length, discovery: discovery, dedupErrors: dedupErrors, discoveryError: discoveryError });
+    await finishRun(runId, verdict.outcome, counts, {
+      results,
+      elapsed_s: Number(totalElapsed),
+      error: verdict.message,
+      discovery: discovery,
+      summary: buildRunSummary(discovery, products.length, queueCounts, discoveryError),
+      skipLabels: skipLabels,
+    });
     console.log(`[cron/daily-ingest] DONE in ${totalElapsed}s — ${results.filter(r => r.published).length} published`);
 
     res.json({

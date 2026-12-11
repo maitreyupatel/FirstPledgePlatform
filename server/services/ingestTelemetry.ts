@@ -175,3 +175,112 @@ export function emptyRunVerdict(s: DiscoverySummary): { outcome: "error" | "no_c
   }
   return { outcome: "no_candidates", legacy: false };
 }
+
+// -- Daily run outcome --
+
+export interface DailyRunFacts {
+  counts: IngestRunCounts;
+  /** Products this run tried to ingest: queue claims plus discovered candidates. */
+  candidates: number;
+  /** null when discovery was not called (the queue covered the run). */
+  discovery: DiscoverySummary | null;
+  dedupErrors: number;
+  /** Set when fetchDailyProducts threw: supply unknown even if no record was emitted. */
+  discoveryError?: string;
+}
+
+/**
+ * One rule for every daily run:
+ * - nothing to do: no_candidates ONLY when every search was answered; failed
+ *   searches or failed duplicate checks are an error (supply unknown);
+ * - otherwise by counts (ingestOutcome), except that a run which created
+ *   nothing while its searches failed is an error, never ok.
+ * A productive run whose searches partly failed keeps ok/partial: the
+ * failure is recorded in detail.summary and surfaced by monitoring.
+ */
+export function dailyRunOutcome(f: DailyRunFacts): { outcome: Exclude<IngestOutcome, "running">; message?: string } {
+  if (f.candidates === 0) {
+    if (f.discoveryError) return { outcome: "error", message: "discovery failed: " + f.discoveryError };
+    if (f.dedupErrors > 0) return { outcome: "error", message: f.dedupErrors + " duplicate check(s) failed; candidates skipped" };
+    if (f.discovery) {
+      const v = emptyRunVerdict(f.discovery);
+      if (v.outcome === "error") return { outcome: "error", message: v.message };
+    }
+    return { outcome: "no_candidates" };
+  }
+  const base = ingestOutcome(f.counts);
+  if ((f.counts.productsCreated ?? 0) === 0 && (discoveryFailed(f.discovery) || !!f.discoveryError)) {
+    return { outcome: "error", message: "nothing created and " + (f.discovery ? f.discovery.failedSlots : 0) + " discovery search(es) unanswered" };
+  }
+  return { outcome: base };
+}
+
+// -- detail.summary: the small, public-safe part of a run's detail --
+
+export interface QueueRunCounts {
+  claimed: number;
+  enqueued: number;
+  released: number;
+  failed: number;
+}
+
+export interface RunSummary {
+  v: 1;
+  searches: number;
+  searchFailedSlots: number;
+  searchFailed: boolean;
+  throttled: boolean;
+  statuses: { [status: string]: number };
+  candidates: number;
+  queue: QueueRunCounts;
+}
+
+export function buildRunSummary(discovery: DiscoverySummary | null, candidates: number, queue: QueueRunCounts, discoveryError?: string): RunSummary {
+  const by = discovery ? discovery.byOutcome : {};
+  return {
+    v: 1,
+    searches: discovery ? discovery.requests : 0,
+    searchFailedSlots: discovery ? discovery.failedSlots : 0,
+    searchFailed: discoveryFailed(discovery) || !!discoveryError,
+    throttled: (by.throttled || 0) + (by.blocked || 0) > 0,
+    statuses: discovery ? discovery.statuses : {},
+    candidates: candidates,
+    queue: queue,
+  };
+}
+
+// -- Exhausted search slots: no schema, read from recent run detail --
+
+/** A label answered with nothing eligible this many times in a row is skipped... */
+export const EXHAUSTED_AFTER = 2;
+/** ...until its last dry answer is this old; then it gets one more try. */
+export const EXHAUSTED_RETRY_DAYS = 14;
+/** Never skip more than this many labels in one run (the plan always keeps searches to make). */
+export const MAX_SKIP_LABELS = 4;
+
+/** `runs`: newest first, any trigger; each with detail.discovery when it had one. */
+export function exhaustedSlotLabels(runs: Array<{ startedAt: string; discovery: DiscoverySummary | null }>, nowMs: number): string[] {
+  const seen: { [label: string]: { dry: number; open: boolean; lastAt: number } } = {};
+  const order: string[] = [];
+  runs.forEach((run) => {
+    if (!run.discovery) return;
+    const at = Date.parse(run.startedAt);
+    run.discovery.slots.forEach((sl) => {
+      let e = seen[sl.label];
+      if (!e) {
+        e = seen[sl.label] = { dry: 0, open: true, lastAt: at };
+        order.push(sl.label);
+      }
+      if (!e.open) return;
+      // Only OFF/OBF's own answers count as dry. A Search-a-licious stand-in is
+      // capped by its read budget, so "nothing eligible" there does not show
+      // the page is dry.
+      const answered = (sl.outcome === "ok" || sl.outcome === "empty") && sl.via !== "sal";
+      if (answered && sl.eligible === 0) e.dry++;
+      else e.open = false; // failed, stand-in or productive: the streak ends here
+    });
+  });
+  return order
+    .filter((l) => seen[l].dry >= EXHAUSTED_AFTER && nowMs - seen[l].lastAt < EXHAUSTED_RETRY_DAYS * 86400000)
+    .slice(0, MAX_SKIP_LABELS);
+}
