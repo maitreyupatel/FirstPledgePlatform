@@ -25,8 +25,8 @@ function buildCosmeticService(opts: {
   ewgScore: number | null;
   aiConfidence?: number;
 }) {
-  // No analysis storage, no research, no compound — isolates the standard
-  // cosmetic path where the confidence bug lived.
+  // No analysis storage, no research — isolates the standard cosmetic path
+  // where the confidence bug lived.
   const service = new AIVettingService("groq", undefined, undefined, undefined, false);
 
   const fakeEwg = {
@@ -53,7 +53,6 @@ function buildCosmeticService(opts: {
 
   (service as any).ewgService = fakeEwg;
   (service as any).aiProvider = fakeProvider;
-  (service as any).compoundService = null;
   (service as any).researchService = null;
   (service as any).sleep = vi.fn().mockResolvedValue(undefined);
 
@@ -151,7 +150,6 @@ describe("E4.8 — unmatched /api/* returns JSON 404, not the SPA shell", () => 
       SupabaseStorage: class {},
     }));
     vi.doMock("../../server/services/aiVettingService.js", () => ({ AIVettingService: class {} }));
-    vi.doMock("../../server/services/citationService.js", () => ({ CitationService: class {} }));
 
     const { default: request } = await import("supertest");
     const { default: app } = await import("../../server/index.js");

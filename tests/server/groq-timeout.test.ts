@@ -20,11 +20,13 @@ vi.mock("groq-sdk", () => ({
   },
 }));
 
-import { GroqProvider } from "../../server/services/providers/groqProvider.js";
+import { GroqProvider, resetDeadModels } from "../../server/services/providers/groqProvider.js";
 
 describe("GroqProvider — timeouts do not trigger model fallback", () => {
   beforeEach(() => {
     createMock.mockReset();
+    // The second test marks a model dead, and the memory is process-wide
+    resetDeadModels();
   });
 
   it("a timeout is thrown after ONE model, not retried across the fallback list", async () => {

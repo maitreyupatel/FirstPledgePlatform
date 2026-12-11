@@ -138,7 +138,6 @@ vi.mock("../../server/storage/supabaseStorage.js", () => ({
 }));
 
 vi.mock("../../server/services/aiVettingService.js", () => ({ AIVettingService: class {} }));
-vi.mock("../../server/services/citationService.js", () => ({ CitationService: class {} }));
 
 let app: any;
 

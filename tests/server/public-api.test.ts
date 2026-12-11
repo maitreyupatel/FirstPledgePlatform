@@ -29,7 +29,6 @@ vi.mock("../../server/storage/supabaseStorage.js", () => ({
 
 // Prevent real AI services from initialising
 vi.mock("../../server/services/aiVettingService.js", () => ({ AIVettingService: class {} }));
-vi.mock("../../server/services/citationService.js", () => ({ CitationService: class {} }));
 
 describe("GET /api/products — includeUnpublished access control", () => {
   it("returns only published products for unauthenticated requests", async () => {

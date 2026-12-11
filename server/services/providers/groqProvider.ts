@@ -5,19 +5,25 @@
  * Model selection: GROQ_MODEL env var overrides the default without a code
  * change (useful after a tier upgrade unlocks stronger models).
  * Default openai/gpt-oss-120b — the strongest model on Groq's free tier as of
- * 2026-07. Fallbacks: openai/gpt-oss-20b (fast, same limits), then
- * qwen/qwen3.6-27b (Groq's other recommended production model — a different
- * model family, so a family-wide outage doesn't kill the pipeline).
- * llama-3.3-70b-versatile and llama-3.1-8b-instant were decommissioned for
+ * 2026-07. Fallback: openai/gpt-oss-20b (fast, same limits).
+ * qwen/qwen3.6-27b was dropped from the chain (decommissioned 2026-09-14), and
+ * llama-3.3-70b-versatile / llama-3.1-8b-instant were decommissioned for
  * free/dev tiers on 2026-06-17 (console.groq.com/docs/deprecations).
+ *
+ * Only a GONE model (decommissioned / not found) moves on to the next model;
+ * it is remembered process-wide in DEAD_MODELS and never called again. Every
+ * other failure (401/403, an exhausted rate limit, a timeout, a 5xx,
+ * truncated or non-JSON output) is thrown after ONE request, because the same
+ * key and prompt fail the same way on any model. The error is tagged so the
+ * pipeline can classify it (see classifyProviderError).
  *
  * Free-tier limits for gpt-oss-120b (org-level): 30 RPM, 1K RPD, 8K TPM,
  * 200K TPD. TPM is the binding constraint — see AI_CALL_DELAY_MS in
  * aiVettingService for pacing.
  */
 
-import Groq, { APIConnectionError } from "groq-sdk";
-import type { AIProvider } from "../aiProvider";
+import Groq from "groq-sdk";
+import type { AIProvider, ProviderUsage, ProviderVerdict } from "../aiProvider";
 import type { ProductType } from "@shared/types";
 import {
   ingredientDataBlock,
@@ -25,7 +31,42 @@ import {
   sanitizeIngredientName,
   validateAnalysisResult,
 } from "./promptSafety";
-import { RateLimitExhaustedError, withRateLimitRetry } from "./retry";
+import { withRateLimitRetry } from "./retry";
+
+/**
+ * Models confirmed gone for this deployment. Module-level so a fresh provider
+ * instance does not re-probe them; tests call resetDeadModels() in beforeEach.
+ */
+const DEAD_MODELS = new Set<string>();
+export function resetDeadModels(): void {
+  DEAD_MODELS.clear();
+}
+
+/** A decommissioned or unknown model: the only failure that moves on to the next model. */
+export function isModelGone(error: any): boolean {
+  const body = (error && error.error) || {};
+  const code = String(body.code || (body.error && body.error.code) || "");
+  const msg = String((error && error.message) || "");
+  return (
+    code === "model_decommissioned" ||
+    code === "model_not_found" ||
+    (error && error.status === 404) ||
+    msg.indexOf("decommissioned") !== -1 ||
+    msg.indexOf("does not exist") !== -1 ||
+    msg.indexOf("no longer supported") !== -1
+  );
+}
+
+/** Token usage of one call; the fields may be absent (mocks, older responses). */
+function usageOf(response: any, model: string): ProviderUsage {
+  const u = (response && response.usage) || {};
+  const details = u.completion_tokens_details || {};
+  const n = (v: unknown) => {
+    const x = Number(v);
+    return Number.isFinite(x) && x > 0 ? x : 0;
+  };
+  return { model, prompt: n(u.prompt_tokens), completion: n(u.completion_tokens), reasoning: n(details.reasoning_tokens) };
+}
 
 export class GroqProvider implements AIProvider {
   private client: Groq;
@@ -33,7 +74,6 @@ export class GroqProvider implements AIProvider {
   private fallbackModels: string[] = [
     "openai/gpt-oss-120b",      // Strongest free-tier model; Groq's recommended default
     "openai/gpt-oss-20b",       // Smaller, faster; same free-tier limits
-    "qwen/qwen3.6-27b"          // Different model family — survives a gpt-oss outage
   ];
 
   constructor(apiKey: string, model: string = process.env.GROQ_MODEL || "openai/gpt-oss-120b") {
@@ -49,71 +89,69 @@ export class GroqProvider implements AIProvider {
     ewgData: any,
     researchSources: any[],
     productType?: ProductType
-  ): Promise<{
-    status: "safe" | "caution" | "banned";
-    rationale: string;
-    description: string;
-    edgeCases: string;
-    confidence: number;
-  }> {
+  ): Promise<ProviderVerdict> {
     const prompt = this.buildPrompt(ingredientName, ewgData, researchSources, productType);
 
-    // Try current model first, then fallback models if decommissioned
-    const modelsToTry = [this.model, ...this.fallbackModels.filter(m => m !== this.model)];
-    let lastError: any;
+    // Current model first, then the fallbacks; a model already known to be
+    // gone is never called again in this process
+    const ordered = [this.model].concat(this.fallbackModels.filter((m) => m !== this.model));
+    const modelsToTry = ordered.filter((m) => !DEAD_MODELS.has(m));
+    let lastError: any = null;
 
-    for (const modelToUse of modelsToTry) {
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const modelToUse = modelsToTry[i];
+      let response: any;
       try {
-        const response = await withRateLimitRetry(
+        response = await withRateLimitRetry(
           () =>
             this.client.chat.completions.create({
               model: modelToUse,
               messages: [{ role: "user", content: prompt }],
               response_format: { type: "json_object" },
               temperature: 0.3,
+              // Bounded, so a runaway reasoning trace cannot drain the daily
+              // token budget; a cut-off completion is rejected below
+              max_completion_tokens: 2048,
             }),
           "Groq"
         );
-
-        const content = response.choices[0]?.message?.content;
-        if (!content) throw new Error("No response from Groq");
-
-        // Update model if we used a fallback
-        if (modelToUse !== this.model) {
-          console.log(`✅ Switched to model: ${modelToUse} (${this.model} was decommissioned)`);
-          this.model = modelToUse;
-        }
-
-        return this.parseResponse(content, ingredientName);
       } catch (error: any) {
-        // Account-level rate limit already retried with backoff — switching
-        // models will not help, surface the structured error to the caller.
-        if (error instanceof RateLimitExhaustedError) {
-          throw error;
+        if (isModelGone(error)) {
+          DEAD_MODELS.add(modelToUse);
+          lastError = error;
+          console.warn(`Model ${modelToUse} is gone, trying the next model...`);
+          continue;
         }
-        // A timeout or dropped connection is not the model's fault: trying
-        // the next model only multiplies the wait (3 models x 30s x 2
-        // attempts could outlast any serverless deadline reserve)
-        if (error instanceof APIConnectionError) {
-          throw error;
-        }
-
-        // Check if model is decommissioned (error structure may vary)
-        const isDecommissioned =
-          (error.status === 400 && error.error?.code === "model_decommissioned") ||
-          (error.status === 400 && error.error?.error?.code === "model_decommissioned") ||
-          (error.message?.includes("decommissioned") || error.message?.includes("no longer supported"));
-
-        if (isDecommissioned) {
-          console.warn(`⚠️  Model ${modelToUse} is decommissioned, trying next model...`);
-        }
-
-        lastError = error;
-        // Try the next model; the last model's error is thrown below.
+        // 401/403, an exhausted 429, a timeout or dropped connection, any
+        // other 4xx/5xx: the same key and prompt fail the same way on any
+        // model, so trying the next one only multiplies the cost
+        throw error;
       }
+
+      // Tokens were spent even when the answer turns out to be unusable
+      const usage = usageOf(response, modelToUse);
+      const choice = response && response.choices ? response.choices[0] : undefined;
+      if (choice && choice.finish_reason === "length") {
+        throw Object.assign(new Error("Groq response truncated (finish_reason=length)"), { truncated: true, usage });
+      }
+      const content = choice && choice.message ? choice.message.content : null;
+      if (!content) throw Object.assign(new Error("Empty Groq response"), { invalidOutput: true, usage });
+      let parsed: any;
+      try {
+        parsed = JSON.parse(content);
+      } catch {
+        throw Object.assign(new Error("Groq response is not JSON"), { invalidOutput: true, usage });
+      }
+
+      // Switch permanently only when the configured model is gone
+      if (modelToUse !== this.model && DEAD_MODELS.has(this.model)) {
+        console.log(`Switched to model: ${modelToUse} (${this.model} is no longer available)`);
+        this.model = modelToUse;
+      }
+      return Object.assign(validateAnalysisResult(parsed, ingredientName, this.defaultDescription(ingredientName)), { usage });
     }
 
-    throw lastError ?? new Error("All Groq models failed");
+    throw Object.assign(new Error("All Groq models are gone"), { allModelsGone: true, cause: lastError });
   }
 
   private buildPrompt(ingredientName: string, ewgData: any, researchSources: any[], productType?: ProductType): string {
@@ -221,7 +259,7 @@ Be specific and evidence-based. The rationale should be unique to this ingredien
   async analyzeIngredientsBatch(
     items: Array<{ name: string; context?: string }>,
     productType?: ProductType
-  ): Promise<Array<{ status: "safe" | "caution" | "banned"; rationale: string; description: string; edgeCases: string; confidence: number }>> {
+  ): Promise<ProviderVerdict[] & { usage?: ProviderUsage }> {
     const isFood = productType === "food" || productType === "supplement";
 
     const list = items
@@ -241,23 +279,51 @@ Return ONLY JSON:
 {"results": [{"name": "<echo the ingredient name>", "status": "safe" | "caution" | "banned", "rationale": "evidence-based, regulator-first", "description": "3 complete sentences", "edgeCases": "one concise line", "confidence": 0.0-1.0}, ...]}
 The results array MUST contain exactly ${items.length} entries, in the same order as the input list.`;
 
-    const response = await withRateLimitRetry(
-      () =>
-        this.client.chat.completions.create({
-          model: this.model,
-          messages: [{ role: "user", content: prompt }],
-          response_format: { type: "json_object" },
-          temperature: 0.3,
-        }),
-      "Groq"
-    );
+    // One model for the whole batch: the first of the chain not known to be gone
+    const model = this.firstLiveModel();
+    let response: any;
+    try {
+      response = await withRateLimitRetry(
+        () =>
+          this.client.chat.completions.create({
+            model,
+            messages: [{ role: "user", content: prompt }],
+            response_format: { type: "json_object" },
+            temperature: 0.3,
+            // Bounded and scaled to the batch, so a runaway reasoning trace
+            // cannot drain the daily token budget; a cut-off completion is
+            // rejected below
+            max_completion_tokens: Math.min(8192, 2048 + 512 * (items.length - 1)),
+          }),
+        "Groq"
+      );
+    } catch (error: any) {
+      // A gone model is remembered so the sequential fallback skips it; any
+      // other failure is thrown as is (the same key fails the same way)
+      if (isModelGone(error)) DEAD_MODELS.add(model);
+      throw error;
+    }
 
-    const content = response.choices[0]?.message?.content;
-    if (!content) throw new Error("No response from Groq (batch)");
+    // Tokens were spent even when the answer turns out to be unusable
+    const usage = usageOf(response, model);
+    const choice = response && response.choices ? response.choices[0] : undefined;
+    if (choice && choice.finish_reason === "length") {
+      throw Object.assign(new Error("Groq batch response truncated (finish_reason=length)"), { truncated: true, usage });
+    }
+    const content = choice && choice.message ? choice.message.content : null;
+    if (!content) throw Object.assign(new Error("No response from Groq (batch)"), { invalidOutput: true, usage });
 
-    const parsed = JSON.parse(content);
+    let parsed: any;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      throw Object.assign(new Error("Groq batch response is not JSON"), { invalidOutput: true, usage });
+    }
     if (!Array.isArray(parsed?.results) || parsed.results.length !== items.length) {
-      throw new Error(`Batch shape mismatch: expected ${items.length} results, got ${parsed?.results?.length ?? "none"}`);
+      throw Object.assign(
+        new Error(`Batch shape mismatch: expected ${items.length} results, got ${parsed?.results?.length ?? "none"}`),
+        { invalidOutput: true, usage }
+      );
     }
 
     // Ordering must be verifiable, not trusted: each echoed name has to match
@@ -268,22 +334,27 @@ The results array MUST contain exactly ${items.length} entries, in the same orde
       const raw = items[i].name.toLowerCase().trim();
       const sanitized = sanitizeIngredientName(items[i].name).toLowerCase();
       if (echoed !== raw && echoed !== sanitized) {
-        throw new Error(`Batch name mismatch at position ${i + 1}: expected "${raw}", got "${echoed}"`);
+        throw Object.assign(new Error(`Batch name mismatch at position ${i + 1}: expected "${raw}", got "${echoed}"`), {
+          invalidOutput: true,
+          usage,
+        });
       }
     }
 
-    return parsed.results.map((r: any, i: number) =>
+    const verdicts: ProviderVerdict[] = parsed.results.map((r: any, i: number) =>
       validateAnalysisResult(r, items[i].name, this.defaultDescription(items[i].name))
     );
+    // The batch's tokens are reported once, on the array, not once per item
+    return Object.assign(verdicts, { usage });
   }
 
-  private parseResponse(text: string, ingredientName: string): any {
-    try {
-      const parsed = JSON.parse(text);
-      return validateAnalysisResult(parsed, ingredientName, this.defaultDescription(ingredientName));
-    } catch (error) {
-      throw new Error(`Failed to parse Groq response: ${error}`);
+  /** The configured model, else the first fallback not known to be gone. */
+  private firstLiveModel(): string {
+    const chain = [this.model].concat(this.fallbackModels);
+    for (let i = 0; i < chain.length; i++) {
+      if (!DEAD_MODELS.has(chain[i])) return chain[i];
     }
+    throw Object.assign(new Error("All Groq models are gone"), { allModelsGone: true });
   }
 
   private defaultDescription(name: string): string {

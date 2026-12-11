@@ -2,7 +2,17 @@
  * EWG Skin Deep Service
  * Fetches ingredient safety scores from EWG Skin Deep database
  * Scores: 1-4 = safe, 5-7 = caution, 8-10 = banned
+ *
+ * OFF unless EWG_LOOKUP=true. EWG answers automated clients with a Cloudflare
+ * challenge (403), so the lookup cost two failed round trips per cosmetic
+ * ingredient and never produced a score, and it was sent with a browser
+ * User-Agent, which is impersonation. When switched on it identifies itself
+ * (HONEST_UA), and a fatal answer ends the lookups for the rest of the run.
+ * Do not enable it in production without EWG's permission.
  */
+
+import { HONEST_UA } from "../utils/userAgent";
+import { LayerGate, OPEN_GATE, classifyHttp } from "./pipelineRun";
 
 export interface EWGIngredientData {
   name: string;
@@ -15,20 +25,52 @@ export interface EWGIngredientData {
 }
 
 export class EWGService {
+  /** Read at call time, so a test or an operator can flip it without rebuilding the service. */
+  static isEnabled(): boolean {
+    return process.env.EWG_LOOKUP === "true";
+  }
+
+  static searchUrl(name: string): string {
+    return `https://www.ewg.org/skindeep/search/?query=${encodeURIComponent(name)}`;
+  }
+
+  /** "Not looked up": no score and no request; the source link is the EWG search page. */
+  static notLookedUp(name: string): EWGIngredientData {
+    return { name, score: null, dataAvailability: null, url: EWGService.searchUrl(name), concerns: [], found: false };
+  }
+
   /**
    * Search for ingredient in EWG Skin Deep database
    * Returns score and data availability information
    */
-  async searchIngredient(ingredientName: string): Promise<EWGIngredientData> {
+  async searchIngredient(ingredientName: string, gate: LayerGate = OPEN_GATE): Promise<EWGIngredientData> {
+    if (!EWGService.isEnabled()) {
+      gate.markOff("ewg");
+      return EWGService.notLookedUp(ingredientName);
+    }
+    if (!gate.allows("ewg")) {
+      gate.skip("ewg");
+      gate.fallback("ewg");
+      return EWGService.notLookedUp(ingredientName);
+    }
+
     try {
       // Try direct ingredient page first
-      const directResult = await this.fetchDirectIngredientPage(ingredientName);
+      const directResult = await this.fetchDirectIngredientPage(ingredientName, gate);
       if (directResult.found) {
         return directResult;
       }
 
+      // A fatal answer (challenge, 403) just switched the layer off for the
+      // run: the search page would fail the same way, so do not ask
+      if (!gate.allows("ewg")) {
+        gate.skip("ewg");
+        gate.fallback("ewg");
+        return EWGService.notLookedUp(ingredientName);
+      }
+
       // If not found, try search page
-      const searchResult = await this.searchEWGDatabase(ingredientName);
+      const searchResult = await this.searchEWGDatabase(ingredientName, gate);
       if (searchResult.found) {
         return searchResult;
       }
@@ -36,96 +78,74 @@ export class EWGService {
       // If still not found, try with misspelling detection
       const suggestions = await this.findSimilarIngredients(ingredientName);
       return {
-        name: ingredientName,
-        score: null,
-        dataAvailability: null,
-        url: `https://www.ewg.org/skindeep/search/?query=${encodeURIComponent(ingredientName)}`,
-        concerns: [],
-        found: false,
+        ...EWGService.notLookedUp(ingredientName),
         suggestedMatches: suggestions.length > 0 ? suggestions : undefined,
       };
     } catch (error) {
       console.error(`Error searching EWG for ${ingredientName}:`, error);
-      return {
-        name: ingredientName,
-        score: null,
-        dataAvailability: null,
-        url: `https://www.ewg.org/skindeep/search/?query=${encodeURIComponent(ingredientName)}`,
-        concerns: [],
-        found: false,
-      };
+      return EWGService.notLookedUp(ingredientName);
     }
+  }
+
+  /**
+   * One EWG request, reported to the run's gate. `parse` turns a 2xx body
+   * into data; the answer is "ok" when that data is usable and "miss" when it
+   * is not. A failure is reported as a short code (never the message) and
+   * swallowed: EWG is best-effort. Resolves with the data, or null.
+   */
+  private async fetchAndParse(
+    url: string,
+    gate: LayerGate,
+    parse: (html: string) => EWGIngredientData
+  ): Promise<EWGIngredientData | null> {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        headers: { "User-Agent": HONEST_UA },
+        // An unanswered EWG request must not hold a cron run past its deadline
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (error: any) {
+      gate.report("ewg", "transient", { reason: error && error.name === "TimeoutError" ? "timeout" : "network" });
+      return null;
+    }
+
+    let data: EWGIngredientData | null = null;
+    if (response.ok) {
+      try {
+        data = parse(await response.text());
+      } catch {
+        gate.report("ewg", "transient", { status: response.status, reason: "bad_body" });
+        return null;
+      }
+    }
+
+    const headers: any = response.headers;
+    const cfChallenge = !!headers && typeof headers.get === "function" && headers.get("cf-mitigated") === "challenge";
+    const c = classifyHttp("ewg", response.status, { cfChallenge, hasData: !!(data && data.found) });
+    gate.report("ewg", c.outcome, { status: response.status, reason: c.reason });
+    return data && data.found ? data : null;
   }
 
   /**
    * Fetch ingredient data from direct EWG ingredient page
    */
-  private async fetchDirectIngredientPage(ingredientName: string): Promise<EWGIngredientData> {
+  private async fetchDirectIngredientPage(ingredientName: string, gate: LayerGate): Promise<EWGIngredientData> {
     const slug = this.slugify(ingredientName);
     const url = `https://www.ewg.org/skindeep/ingredients/${slug}/`;
 
-    try {
-      const response = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        },
-        // An unanswered EWG request must not hold a cron run past its deadline
-        signal: AbortSignal.timeout(10_000),
-      });
-
-      if (response.ok) {
-        const html = await response.text();
-        return this.parseEWGPage(html, ingredientName, url);
-      }
-    } catch (error) {
-      // Page doesn't exist or network error
-    }
-
-    return {
-      name: ingredientName,
-      score: null,
-      dataAvailability: null,
-      url,
-      concerns: [],
-      found: false,
-    };
+    const data = await this.fetchAndParse(url, gate, (html) => this.parseEWGPage(html, ingredientName, url));
+    return data || { name: ingredientName, score: null, dataAvailability: null, url, concerns: [], found: false };
   }
 
   /**
    * Search EWG database using search API/page
    */
-  private async searchEWGDatabase(ingredientName: string): Promise<EWGIngredientData> {
-    const searchUrl = `https://www.ewg.org/skindeep/search/?query=${encodeURIComponent(ingredientName)}`;
+  private async searchEWGDatabase(ingredientName: string, gate: LayerGate): Promise<EWGIngredientData> {
+    const searchUrl = EWGService.searchUrl(ingredientName);
 
-    try {
-      const response = await fetch(searchUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        },
-        // An unanswered EWG request must not hold a cron run past its deadline
-        signal: AbortSignal.timeout(10_000),
-      });
-
-      if (response.ok) {
-        const html = await response.text();
-        // Try to extract first result from search page
-        const result = this.parseSearchResults(html, ingredientName);
-        if (result.found) {
-          return result;
-        }
-      }
-    } catch (error) {
-      console.error(`Error searching EWG database:`, error);
-    }
-
-    return {
-      name: ingredientName,
-      score: null,
-      dataAvailability: null,
-      url: searchUrl,
-      concerns: [],
-      found: false,
-    };
+    const data = await this.fetchAndParse(searchUrl, gate, (html) => this.parseSearchResults(html, ingredientName));
+    return data || EWGService.notLookedUp(ingredientName);
   }
 
   /**
