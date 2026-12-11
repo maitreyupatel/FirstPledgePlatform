@@ -3,6 +3,8 @@
  * Searches multiple sources (Healthline, PubMed, FDA) for ingredient information
  */
 
+import { LayerGate, OPEN_GATE, classifyHttp } from "./pipelineRun";
+
 export interface ResearchResult {
   source: "healthline" | "pubmed" | "fda" | "fssai" | "other";
   url: string;
@@ -14,6 +16,9 @@ export interface ResearchResult {
 export type ResearchContext = "cosmetic" | "food";
 
 export class ResearchService {
+  /** An unanswered search must not hold a cron run past its deadline. */
+  static readonly TIMEOUT_MS = 8_000;
+
   private googleApiKey?: string;
   private googleCxId?: string;
   private lastRequestTime: number = 0;
@@ -80,36 +85,48 @@ export class ResearchService {
   async searchIngredient(
     ingredientName: string,
     context: ResearchContext = "cosmetic",
+    gate: LayerGate = OPEN_GATE,
   ): Promise<ResearchResult[]> {
     const results: ResearchResult[] = [];
 
     if (!this.googleApiKey || !this.googleCxId) {
-      // Silently return empty if not configured
+      // Optional layer: not configured means no request and no failure
+      gate.markOff("cse");
       return results;
     }
 
-    // If we've hit too many consecutive errors, skip research search
+    // A dead key or a spent quota on this warm instance: do not ask again
     if (this.consecutiveErrors >= this.maxConsecutiveErrors) {
       console.debug("Skipping research search due to consecutive API errors");
+      gate.skip("cse");
+      gate.fallback("cse");
       return results;
     }
 
     const plan: Array<{ label: string; run: () => Promise<ResearchResult | null> }> =
       context === "food"
         ? [
-            { label: "FSSAI", run: () => this.searchFSSAI(ingredientName) },
-            { label: "PubMed", run: () => this.searchPubMedFood(ingredientName) },
-            { label: "FDA", run: () => this.searchFDAFood(ingredientName) },
+            { label: "FSSAI", run: () => this.searchFSSAI(ingredientName, gate) },
+            { label: "PubMed", run: () => this.searchPubMedFood(ingredientName, gate) },
+            { label: "FDA", run: () => this.searchFDAFood(ingredientName, gate) },
           ]
         : [
-            { label: "Healthline", run: () => this.searchHealthline(ingredientName) },
-            { label: "PubMed", run: () => this.searchPubMed(ingredientName) },
-            { label: "FDA", run: () => this.searchFDA(ingredientName) },
+            { label: "Healthline", run: () => this.searchHealthline(ingredientName, gate) },
+            { label: "PubMed", run: () => this.searchPubMed(ingredientName, gate) },
+            { label: "FDA", run: () => this.searchFDA(ingredientName, gate) },
           ];
 
     for (const step of plan) {
       // Quota-exhausted: skip remaining research (EWG/E-number + AI continue)
       if (!this.hasQuota()) break;
+      // Switched off for this run by an earlier answer (a dead key, or three
+      // transient failures in a row): sticky, so the rest of the plan and
+      // every later ingredient of the run is skipped
+      if (!gate.allows("cse")) {
+        gate.skip("cse");
+        gate.fallback("cse");
+        break;
+      }
       try {
         await this.rateLimit();
         const result = await step.run();
@@ -159,7 +176,8 @@ export class ResearchService {
       this.consecutiveErrors++;
     }
     
-    // Silently skip on client errors (400-499) - likely invalid query or API issue
+    // Client errors (400/401/403/404) were already reported as fatal in
+    // searchGoogle (which also stops this instance); nothing more to count
   }
 
   private sleep(ms: number): Promise<void> {
@@ -169,103 +187,114 @@ export class ResearchService {
   /**
    * Search Healthline for ingredient information
    */
-  private async searchHealthline(ingredientName: string): Promise<ResearchResult | null> {
+  private async searchHealthline(ingredientName: string, gate: LayerGate): Promise<ResearchResult | null> {
     const query = `site:healthline.com ${ingredientName} skincare cosmetic ingredient`;
-    return this.searchGoogle(query, "healthline", ingredientName);
+    return this.searchGoogle(query, "healthline", ingredientName, gate);
   }
 
   /**
    * Search PubMed for scientific research
    */
-  private async searchPubMed(ingredientName: string): Promise<ResearchResult | null> {
+  private async searchPubMed(ingredientName: string, gate: LayerGate): Promise<ResearchResult | null> {
     const query = `site:pubmed.ncbi.nlm.nih.gov ${ingredientName} safety cosmetic`;
-    return this.searchGoogle(query, "pubmed", ingredientName);
+    return this.searchGoogle(query, "pubmed", ingredientName, gate);
   }
 
   /**
    * Search FDA for regulatory information
    */
-  private async searchFDA(ingredientName: string): Promise<ResearchResult | null> {
+  private async searchFDA(ingredientName: string, gate: LayerGate): Promise<ResearchResult | null> {
     const query = `site:fda.gov ${ingredientName} cosmetic ingredient safety`;
-    return this.searchGoogle(query, "fda", ingredientName);
+    return this.searchGoogle(query, "fda", ingredientName, gate);
   }
 
   /**
    * Search FSSAI (Food Safety and Standards Authority of India) — the primary
    * regulatory context for food products on this India-focused platform.
    */
-  private async searchFSSAI(ingredientName: string): Promise<ResearchResult | null> {
+  private async searchFSSAI(ingredientName: string, gate: LayerGate): Promise<ResearchResult | null> {
     const query = `site:fssai.gov.in ${ingredientName} food additive standard`;
-    return this.searchGoogle(query, "fssai", ingredientName);
+    return this.searchGoogle(query, "fssai", ingredientName, gate);
   }
 
   /** Food-framed PubMed search (dietary safety, not topical). */
-  private async searchPubMedFood(ingredientName: string): Promise<ResearchResult | null> {
+  private async searchPubMedFood(ingredientName: string, gate: LayerGate): Promise<ResearchResult | null> {
     const query = `site:pubmed.ncbi.nlm.nih.gov ${ingredientName} food safety dietary`;
-    return this.searchGoogle(query, "pubmed", ingredientName);
+    return this.searchGoogle(query, "pubmed", ingredientName, gate);
   }
 
   /** Food-framed FDA search (additive status / GRAS, not cosmetic). */
-  private async searchFDAFood(ingredientName: string): Promise<ResearchResult | null> {
+  private async searchFDAFood(ingredientName: string, gate: LayerGate): Promise<ResearchResult | null> {
     const query = `site:fda.gov ${ingredientName} food additive GRAS`;
-    return this.searchGoogle(query, "fda", ingredientName);
+    return this.searchGoogle(query, "fda", ingredientName, gate);
   }
 
   /**
-   * Generic Google Custom Search
+   * Generic Google Custom Search. Every answer is reported to the run's gate
+   * (sticky failure), and neither the request URL (it carries the API key)
+   * nor the response body ever ends up in an error or a log line.
    */
   private async searchGoogle(
     query: string,
     source: ResearchResult["source"],
-    ingredientName: string
+    ingredientName: string,
+    gate: LayerGate
   ): Promise<ResearchResult | null> {
     if (!this.googleApiKey || !this.googleCxId) {
       return null;
     }
 
+    const url = `https://www.googleapis.com/customsearch/v1?key=${this.googleApiKey}&cx=${this.googleCxId}&q=${encodeURIComponent(query)}&num=1`;
+
+    // Every request counts against the daily quota, success or failure
+    this.spendQuota();
+    let response: Response;
     try {
-      const url = `https://www.googleapis.com/customsearch/v1?key=${this.googleApiKey}&cx=${this.googleCxId}&q=${encodeURIComponent(query)}&num=1`;
-
-      // Every request counts against the daily quota, success or failure
-      this.spendQuota();
-      const response = await fetch(url);
-      
-      if (!response.ok) {
-        // Don't log every error - let handleSearchError handle it
-        const errorData = await response.json().catch(() => ({}));
-        
-        // Throw error to be caught by handleSearchError
-        const error: any = new Error(`Google Search API error: ${response.status}`);
-        error.status = response.status;
-        error.message = errorData.error?.message || error.message;
-        throw error;
-      }
-
-      const data = await response.json();
-
-      if (data.items && data.items.length > 0) {
-        const item = data.items[0];
-        
-        // Calculate relevance based on title and snippet matching ingredient name
-        const relevance = this.calculateRelevance(
-          item.title + " " + item.snippet,
-          ingredientName
-        );
-
-        return {
-          source,
-          url: item.link,
-          title: item.title,
-          snippet: item.snippet,
-          relevance,
-        };
-      }
-
-      return null;
-    } catch (error: any) {
-      // Re-throw to be handled by handleSearchError
-      throw error;
+      response = await fetch(url, { signal: AbortSignal.timeout(ResearchService.TIMEOUT_MS) });
+    } catch (e: any) {
+      gate.report("cse", "transient", { reason: e && e.name === "TimeoutError" ? "timeout" : "network" });
+      // Never the original error: its text can carry the URL
+      throw Object.assign(new Error("Google Search request failed"), { status: 0 });
     }
+
+    if (!response.ok) {
+      const c = classifyHttp("cse", response.status);
+      gate.report("cse", c.outcome, { status: response.status, reason: c.reason });
+      // A dead key or a spent quota fails the same way for every caller, so
+      // this warm instance stops asking too, even for callers without a run
+      // (a key change needs a redeploy on Vercel anyway)
+      if (c.outcome === "fatal" || c.outcome === "rate_limited") this.consecutiveErrors = this.maxConsecutiveErrors;
+      // Thrown for handleSearchError; the response body is dropped
+      throw Object.assign(new Error(`Google Search API error: ${response.status}`), { status: response.status });
+    }
+
+    let data: any;
+    try {
+      data = await response.json();
+    } catch {
+      gate.report("cse", "transient", { status: response.status, reason: "bad_body" });
+      throw Object.assign(new Error("Google Search returned an unreadable body"), { status: 0 });
+    }
+
+    const hasItems = !!(data && data.items && data.items.length > 0);
+    gate.report("cse", hasItems ? "ok" : "miss", { status: response.status });
+    if (!hasItems) return null;
+
+    const item = data.items[0];
+
+    // Calculate relevance based on title and snippet matching ingredient name
+    const relevance = this.calculateRelevance(
+      item.title + " " + item.snippet,
+      ingredientName
+    );
+
+    return {
+      source,
+      url: item.link,
+      title: item.title,
+      snippet: item.snippet,
+      relevance,
+    };
   }
 
   /**
