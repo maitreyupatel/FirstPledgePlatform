@@ -3,6 +3,7 @@
  * discovery_7d (what the searches answered), queue (what is parked and why)
  * and cache_windows (the two analysis-cache windows). Each part fails on its
  * own: an unreadable queue must not take the whole response down.
+ * Also: the admin "refresh" endpoint forces the re-analysis.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import request from "supertest";
@@ -15,8 +16,14 @@ const state: {
   queue: unknown[];
   queueThrows: boolean;
   runsCalls: unknown[][];
-} = { runs: [], queue: [], queueThrows: false, runsCalls: [] };
+  calls: unknown[][];
+  forced: boolean[];
+} = { runs: [], queue: [], queueThrows: false, runsCalls: [], calls: [], forced: [] };
 
+// server/index.ts calls dotenv.config() on this base, and a developer .env
+// points at PRODUCTION: a test must never load it (the trust-ui-monitoring
+// branch guards the source itself; mocking keeps this file safe on either base).
+vi.mock("dotenv", () => ({ default: { config: () => ({}) }, config: () => ({}) }));
 vi.mock("../../server/middleware/auth", () => ({
   requireAuth: (_req: unknown, _res: unknown, next: () => void) => next(),
   optionalAuth: (_req: unknown, _res: unknown, next: () => void) => next(),
@@ -36,16 +43,31 @@ vi.mock("../../server/storage/supabaseStorage.js", () => ({
     }
   },
 }));
-vi.mock("../../server/services/aiVettingService.js", () => ({ AIVettingService: class {} }));
+vi.mock("../../server/services/aiVettingService.js", () => ({
+  AIVettingService: class {
+    async analyzeIngredient(name: string, type: string) {
+      // The forced scope is read at call time. vi.resetModules() gives the
+      // server its own copy of analysisContext, so load the copy it uses.
+      const { isRefreshForced } = await import("../../server/services/analysisContext");
+      state.calls.push([name, type]);
+      state.forced.push(isRefreshForced());
+      return { name, status: "safe" };
+    }
+  },
+}));
 vi.mock("../../server/services/citationService.js", () => ({ CitationService: class {} }));
 
-async function status() {
+async function loadApp() {
   process.env.NODE_ENV = "production";
   process.env.SUPABASE_URL = "https://example.supabase.co";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "service-key";
   vi.resetModules();
   const { default: app } = await import("../../server/index.js");
-  return request(app).get("/api/admin/cron-status");
+  return app;
+}
+
+async function status() {
+  return request(await loadApp()).get("/api/admin/cron-status");
 }
 
 const throttledDiscovery = {
@@ -89,8 +111,11 @@ beforeEach(() => {
   state.queue = [];
   state.queueThrows = false;
   state.runsCalls = [];
+  state.calls = [];
+  state.forced = [];
   delete process.env.INGEST_REUSE_DAYS;
   delete process.env.INGREDIENT_REFRESH_DAYS;
+  delete process.env.GROQ_API_KEY;
 });
 
 describe("GET /api/admin/cron-status: pipeline signals", () => {
@@ -173,5 +198,30 @@ describe("GET /api/admin/cron-status: pipeline signals", () => {
     const res = await status();
     expect(res.body).toMatchObject({ total_products: 0, published: 0, drafts: 0, cron_schedule: "0 9 * * *" });
     expect(res.body.last_7_days).toHaveLength(7);
+  });
+});
+
+describe("POST /api/admin/ingredient-analyses/:name/refresh: forced", () => {
+  async function refresh(name: string, query = "") {
+    process.env.AI_PROVIDER = "groq";
+    process.env.GROQ_API_KEY = "test-key"; // a placeholder: the service is mocked
+    return request(await loadApp()).post("/api/admin/ingredient-analyses/" + name + "/refresh" + query);
+  }
+
+  it("re-analyses inside the forced scope, so a row inside the ingest reuse window is not served from the cache", async () => {
+    const res = await refresh("sugar", "?productType=food");
+    expect(res.status).toBe(200);
+    expect(state.calls).toEqual([["sugar", "food"]]);
+    expect(state.forced).toEqual([true]);
+  });
+
+  it("keeps the cosmetic default and still rejects an invalid product type before any analysis", async () => {
+    expect((await refresh("glycerin")).status).toBe(200);
+    expect(state.calls).toEqual([["glycerin", "cosmetic"]]);
+    expect(state.forced).toEqual([true]);
+
+    state.calls = [];
+    expect((await refresh("sugar", "?productType=banana")).status).toBe(400);
+    expect(state.calls).toEqual([]);
   });
 });
