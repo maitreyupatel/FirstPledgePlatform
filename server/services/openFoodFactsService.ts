@@ -464,6 +464,9 @@ export class OpenFoodFactsService {
         run.slot(t, "off", off);
         return;
       }
+      // Never sent (the deadline closed between the check and the start): OFF did
+      // not fail, so nothing stands in for it and there is no slot to report.
+      if (off.reason.indexOf("not_sent:") === 0) return;
     }
     const offWhy = off ? off.reason : "off_unavailable:" + run.http.unavailableReason("search", "off");
     if (this.opts.salFallback !== false && run.http.canSend("search", "sal")) {

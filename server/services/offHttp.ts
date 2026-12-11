@@ -200,10 +200,27 @@ export class OffHttpClient {
     if (this.cooling[host]) return this.cooling[host];
     return this.budgetLeft(kind, host) ? "deadline" : "budget";
   }
+  /** True when a request to this host can start now and still begin 3 s before the
+   *  deadline, counting the host gap and rolling cap it would first have to wait out
+   *  (pace refuses on the same arithmetic, so the two never disagree). */
   canSend(kind: OffKind, host: OffHost): boolean {
     if (this.cooling[host] || !this.budgetLeft(kind, host)) return false;
-    if (this.o.deadlineAt !== undefined && this.now() + MIN_TIME_LEFT_MS > this.o.deadlineAt) return false;
+    if (this.o.deadlineAt !== undefined) {
+      const now = this.now();
+      if (now + this.paceWait(host, host + ":" + kind, now).wait + MIN_TIME_LEFT_MS > this.o.deadlineAt) return false;
+    }
     return true;
+  }
+
+  /** How long a request to this host must wait before it may start, and the recent starts it was judged on. */
+  private paceWait(host: OffHost, bucket: string, now: number): { wait: number; recent: number[] } {
+    let wait = 0;
+    const last = this.lastStart[host];
+    if (last !== undefined) wait = Math.max(wait, last + (MIN_GAP_MS[host] || 0) - now);
+    const recent = (this.starts[bucket] || []).filter((t) => now - t < 60_000);
+    const cap = PER_MINUTE_CAP[bucket];
+    if (cap && recent.length >= cap) wait = Math.max(wait, recent[0] + 60_000 - now);
+    return { wait: wait, recent: recent };
   }
 
   /** Waits out the host gap and the rolling cap, then claims the start slot.
@@ -211,18 +228,13 @@ export class OffHttpClient {
    *  into the last 3 s before the deadline. */
   private async pace(host: OffHost, bucket: string): Promise<boolean> {
     const now = this.now();
-    let wait = 0;
-    const last = this.lastStart[host];
-    if (last !== undefined) wait = Math.max(wait, last + (MIN_GAP_MS[host] || 0) - now);
-    const recent = (this.starts[bucket] || []).filter((t) => now - t < 60_000);
-    const cap = PER_MINUTE_CAP[bucket];
-    if (cap && recent.length >= cap) wait = Math.max(wait, recent[0] + 60_000 - now);
-    if (this.o.deadlineAt !== undefined && now + wait + MIN_TIME_LEFT_MS > this.o.deadlineAt) return false;
-    if (wait > 0) await this.sleep(wait);
+    const p = this.paceWait(host, bucket, now);
+    if (this.o.deadlineAt !== undefined && now + p.wait + MIN_TIME_LEFT_MS > this.o.deadlineAt) return false;
+    if (p.wait > 0) await this.sleep(p.wait);
     const t = this.now();
     this.lastStart[host] = t;
-    recent.push(t);
-    this.starts[bucket] = recent;
+    p.recent.push(t);
+    this.starts[bucket] = p.recent;
     return true;
   }
 

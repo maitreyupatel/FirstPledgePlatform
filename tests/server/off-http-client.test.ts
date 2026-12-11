@@ -203,6 +203,16 @@ describe("OffHttpClient - deadline", () => {
     expect(clock.sleeps).toEqual([]);
   });
 
+  it("canSend counts the gap a request would first have to wait out, so it agrees with request", async () => {
+    const clock = fakeClock();
+    const c = new OffHttpClient({ fetchImpl: async () => searchOk(), sleep: clock.sleep, now: clock.now, random: clock.random, deadlineAt: T0 + 4000 });
+    expect(c.canSend("search", "off")).toBe(true);
+    await c.request(spec("off", OFF_SEARCH));
+    expect(c.canSend("search", "off")).toBe(false); // the 2 s gap would start the next one inside the 3 s margin
+    expect(c.unavailableReason("search", "off")).toBe("deadline");
+    expect(c.canSend("search", "obf")).toBe(true); // another host has no gap to wait out
+  });
+
   it("sends nothing once the deadline has passed, and says why", async () => {
     const clock = fakeClock();
     let n = 0;

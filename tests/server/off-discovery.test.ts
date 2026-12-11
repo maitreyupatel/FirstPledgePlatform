@@ -225,6 +225,19 @@ describe("failing everywhere", () => {
     for (const c of t.calls) expect(c.at).toBeLessThanOrEqual(ODD + 10_000 - 3_000);
   });
 
+  it("a deadline too near for the next host gap ends the food plan quietly: no SAL stand-in for an OFF that never failed", async () => {
+    const records: DiscoveryRecord[] = [];
+    const t = service(ODD, (url) => (SAL_SEARCH(url) ? res(200, { count: 0, page: 1, hits: [] }, J) : emptyPage()));
+    // Two OFF pages fit (t=0 and t=2 s); a third would start at t=4 s, inside the 3 s margin of 6 s.
+    const found = await t.s.fetchDailyProducts(2, undefined, (r) => records.push(r), { deadlineAt: ODD + 6_000 });
+    expect(found).toEqual([]);
+    expect(count(t.urls(), OFF_SEARCH)).toBe(2);
+    expect(count(t.urls(), SAL_SEARCH)).toBe(0);
+    expect(slots(records).filter((s) => s.outcome === "error" || s.reason.indexOf("not_sent") >= 0)).toEqual([]);
+    expect(emptyRunVerdict(summarizeDiscovery(records))).toEqual({ outcome: "no_candidates", legacy: false });
+    for (const c of t.calls) expect(c.at).toBeLessThanOrEqual(ODD + 6_000 - 3_000);
+  });
+
   it("a deadline that has already passed sends nothing and leaves only the auth record: an error, not a dry day", async () => {
     const records: DiscoveryRecord[] = [];
     const t = service(ODD, () => emptyPage());
