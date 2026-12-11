@@ -17,8 +17,6 @@ import {
 import { SupabaseStorage } from "./storage/supabaseStorage";
 import { buildSourceUrl as buildEwgSourceUrl } from "./utils/ewgUrlBuilder";
 import { AIVettingService } from "./services/aiVettingService";
-import { CitationService } from "./services/citationService";
-import { FSSAI_LABELLING_URL } from "./services/genericDeclarations";
 import { requireAuth, optionalAuth } from "./middleware/auth";
 import { buildCronRouter } from "./routes/cron";
 import { buildAdminReingestRouter } from "./routes/adminReingest";
@@ -38,7 +36,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT ?? 3000);
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
 
-// Initialize AI and Citation services
+// Initialize the AI vetting service
 // Default to Groq for generous free tier (14,400 requests/day, 30 requests/minute)
 const aiProviderType = (process.env.AI_PROVIDER || "groq") as "gemini" | "openai" | "groq";
 const geminiApiKey = process.env.GEMINI_API_KEY;
@@ -77,7 +75,6 @@ switch (aiProviderType) {
 }
 
 let aiVettingService: AIVettingService | null = null;
-let citationService: CitationService | null = null;
 
 try {
   if (aiApiKey) {
@@ -96,17 +93,6 @@ try {
   }
 } catch (error) {
   console.error("❌ Failed to initialize AI Vetting Service:", error);
-}
-
-try {
-  if (googleApiKey && googleCxId) {
-    citationService = new CitationService(googleApiKey, googleCxId);
-    console.log("✅ Citation Service initialized");
-  } else {
-    console.warn("⚠️  GOOGLE_API_KEY or GOOGLE_CX_ID not set. Citation search disabled.");
-  }
-} catch (error) {
-  console.error("❌ Failed to initialize Citation Service:", error);
 }
 
 const app = express();
@@ -601,47 +587,30 @@ app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, async (req,
       const productType = payload.productType ?? "cosmetic";
       const analyses = await aiVettingService.analyzeIngredients(lines, productType);
       
-      // Enhance with citation search if available
-      const ingredients = await Promise.all(
-        analyses.map(async (analysis) => {
-          let sourceUrl = analysis.sourceUrl;
-          
-          // If citation service is available and URL doesn't look like a real EWG URL, try to find better citation
-          if (citationService) {
-            // Only search if the URL is NOT a proper EWG ingredient page (i.e., it's a search URL or generic URL)
-            const isProperEwgIngredientPage = sourceUrl.includes("ewg.org/skindeep/ingredients/") && !sourceUrl.includes("/search/");
-            // A generic-declaration verdict cites the regulation it rests on;
-            // a search hit for the class name would misattribute it
-            if (!isProperEwgIngredientPage && sourceUrl !== FSSAI_LABELLING_URL) {
-              try {
-                const betterUrl = await citationService.findBestCitation(analysis.name);
-                sourceUrl = betterUrl;
-              } catch (error) {
-                console.error(`Error finding citation for ${analysis.name}:`, error);
-                // Keep the original URL from AI
-              }
-            }
-          }
+      // The source URL is the one the pipeline chose (a curated registry page,
+      // the EWG page, or the regulation a generic declaration rests on). It is
+      // returned as is: a search-engine first hit used to replace it here.
+      const ingredients = analyses.map((analysis) => {
+        const sourceUrl = analysis.sourceUrl;
 
-          return {
-            id: cryptoRandomId(),
-            name: analysis.name,
-            status: analysis.status,
-            rationale: analysis.rationale,
-            sourceUrl,
-            originalStatus: analysis.status,
-            isOverride: false,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            // Include new fields if available (these may not be in the Ingredient type yet)
-            ...(analysis.description && { description: analysis.description }),
-            ...(analysis.edgeCases && { edgeCases: analysis.edgeCases }),
-            ...(analysis.ewgScore !== undefined && { ewgScore: analysis.ewgScore }),
-            ...(analysis.researchSources && { researchSources: analysis.researchSources }),
-            ...(analysis.suggestedMatches && { suggestedMatches: analysis.suggestedMatches }),
-          };
-        })
-      );
+        return {
+          id: cryptoRandomId(),
+          name: analysis.name,
+          status: analysis.status,
+          rationale: analysis.rationale,
+          sourceUrl,
+          originalStatus: analysis.status,
+          isOverride: false,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          // Include new fields if available (these may not be in the Ingredient type yet)
+          ...(analysis.description && { description: analysis.description }),
+          ...(analysis.edgeCases && { edgeCases: analysis.edgeCases }),
+          ...(analysis.ewgScore !== undefined && { ewgScore: analysis.ewgScore }),
+          ...(analysis.researchSources && { researchSources: analysis.researchSources }),
+          ...(analysis.suggestedMatches && { suggestedMatches: analysis.suggestedMatches }),
+        };
+      });
 
       const overallStatus = deriveOverallStatus(ingredients.map(i => i.status));
       const summary = buildSummary(overallStatus, ingredients.length);

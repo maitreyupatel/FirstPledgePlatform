@@ -150,7 +150,6 @@ describe("E4.8 — unmatched /api/* returns JSON 404, not the SPA shell", () => 
       SupabaseStorage: class {},
     }));
     vi.doMock("../../server/services/aiVettingService.js", () => ({ AIVettingService: class {} }));
-    vi.doMock("../../server/services/citationService.js", () => ({ CitationService: class {} }));
 
     const { default: request } = await import("supertest");
     const { default: app } = await import("../../server/index.js");
