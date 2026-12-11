@@ -11,6 +11,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { PipelineRun } from "../../server/services/pipelineRun.js";
 
 // ──────────────────────────────────────────────
 // AIVettingService routing tests
@@ -94,7 +95,8 @@ describe("AIVettingService — product type routing", () => {
 
     await svc.analyzeIngredient("retinol", "cosmetic");
 
-    expect(mockEwgSearch).toHaveBeenCalledWith("retinol");
+    // The second argument is the run: EWG reports to it (sticky failure)
+    expect(mockEwgSearch).toHaveBeenCalledWith("retinol", expect.any(PipelineRun));
     expect(mockFoodLookup).not.toHaveBeenCalled();
   });
 
@@ -120,7 +122,7 @@ describe("AIVettingService — product type routing", () => {
 
     await svc.analyzeIngredient("water", "unknown");
 
-    expect(mockEwgSearch).toHaveBeenCalledWith("water");
+    expect(mockEwgSearch).toHaveBeenCalledWith("water", expect.any(PipelineRun));
     expect(mockFoodLookup).not.toHaveBeenCalled();
   });
 

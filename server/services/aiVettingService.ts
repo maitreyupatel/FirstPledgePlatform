@@ -3,7 +3,7 @@ import { EWGService, EWGIngredientData } from "./ewgService";
 import { ResearchService, ResearchResult } from "./researchService";
 import { IngredientAnalysisService } from "./ingredientAnalysisService";
 import { FoodSafetyService, FoodSafetyData } from "./foodSafetyService";
-import type { AIProvider } from "./aiProvider";
+import type { AIProvider, ProviderUsage, ProviderVerdict } from "./aiProvider";
 import { GeminiProvider } from "./providers/geminiProvider";
 import { OpenAIProvider } from "./providers/openaiProvider";
 import { GroqProvider } from "./providers/groqProvider";
@@ -11,6 +11,7 @@ import { parseAdditiveCode } from "../utils/additiveCode";
 import { analysisCacheKey } from "../utils/cacheKey";
 import { looksGarbledIngredientName } from "../utils/ingredientParser";
 import { genericDeclarationVerdict } from "./genericDeclarations";
+import { PipelineRun, classifyProviderError, statusOf } from "./pipelineRun";
 
 export interface IngredientAnalysis {
   name: string;
@@ -37,6 +38,37 @@ export class AnalysisDeadlineError extends Error {
     super(`Analysis deadline exceeded after ${done}/${total} ingredients — retry will resume from cache`);
     this.name = "AnalysisDeadlineError";
   }
+}
+
+/**
+ * No verdict and nothing authoritative to fall back on: nothing was cached
+ * and the next run retries. `provider` and `stopRun` let callers recognise it
+ * without class identity (as AnalysisDeadlineError's `deadline`); `stopRun`
+ * means the provider will fail the same way for every further ingredient of
+ * this run (rate limit, 401/403, every model gone, repeated failures), so the
+ * caller should stop instead of burning its budget on retries.
+ */
+export class AnalysisProviderError extends Error {
+  readonly provider = true;
+  constructor(
+    readonly ingredient: string,
+    readonly kind: string,
+    readonly stopRun: boolean,
+    readonly cause?: unknown
+  ) {
+    super(`AI provider gave no verdict for "${ingredient}" (${kind}); nothing cached, the next run retries it`);
+    this.name = "AnalysisProviderError";
+  }
+
+  /** The code RateLimitExhaustedError carries, for callers that key on it. */
+  get code(): string | undefined {
+    return this.kind === "rate_limit" ? "RATE_LIMITED" : undefined;
+  }
+}
+
+/** What one fresh analysis needs from its caller: the run it belongs to. */
+interface AnalysisContext {
+  run: PipelineRun;
 }
 
 export class AIVettingService {
@@ -118,18 +150,30 @@ export class AIVettingService {
     return `${analysisCacheKey(ingredientName)}|${productType}`;
   }
 
-  async analyzeIngredient(ingredientName: string, productType: ProductType = "cosmetic"): Promise<IngredientAnalysis> {
+  async analyzeIngredient(
+    ingredientName: string,
+    productType: ProductType = "cosmetic",
+    opts: { run?: PipelineRun } = {}
+  ): Promise<IngredientAnalysis> {
+    // Without a run of its own (admin and /api/vet-ingredients calls) the
+    // request gets the same stickiness a cron run gets across the day
+    const run = opts.run || new PipelineRun("adhoc");
+
     // A generic label declaration has a fixed verdict (E1.12), checked ahead
     // of the cache so a stale AI row for it (scored ~0.2) is never served.
     // Computed, never cached: the cache is shared with deployed code that
     // predates this rule, and must not change that code's verdicts.
     const generic = genericDeclarationVerdict(ingredientName, productType);
-    if (generic) return generic;
+    if (generic) {
+      run.counts.generic += 1;
+      return generic;
+    }
 
     // Step 0: Check permanent storage (cache key is ingredient_name + product_type)
     if (this.analysisService) {
       const storedAnalysis = await this.analysisService.getAnalysis(ingredientName, productType);
       if (storedAnalysis && !this.analysisService.shouldRefreshAnalysis(storedAnalysis)) {
+        run.counts.cacheHits += 1;
         console.debug(`Using stored analysis for "${ingredientName}" (${productType})`);
         // The row is keyed by canonical name ("ins 211", "sugar"); the
         // report shows the label's own wording.
@@ -137,8 +181,22 @@ export class AIVettingService {
       }
     }
 
+    this.assertRunMayContinue(ingredientName, run);
+
     // Coalesced and wording-neutral results carry THIS caller's wording
-    return { ...(await this.analyzeFresh(ingredientName, productType)), name: ingredientName };
+    return { ...(await this.analyzeFresh(ingredientName, productType, { run })), name: ingredientName };
+  }
+
+  /**
+   * A run stopped by the provider (rate limit, 401/403, every model gone, too
+   * many failures in a row) starts no further fresh analysis: nothing is
+   * called and nothing is cached. A deadline stop is the caller's own budget
+   * and does not take the provider away.
+   */
+  private assertRunMayContinue(name: string, run: PipelineRun): void {
+    if (run.stoppedBy !== null && run.stoppedBy !== "deadline") {
+      throw new AnalysisProviderError(name, "run_stopped_" + run.stoppedBy, true);
+    }
   }
 
   /**
@@ -167,10 +225,11 @@ export class AIVettingService {
    * Run a fresh (non-cached) analysis. Identical concurrent calls are
    * deduplicated: the second caller awaits the first caller's promise.
    */
-  private analyzeFresh(ingredientName: string, productType: ProductType): Promise<IngredientAnalysis> {
+  private analyzeFresh(ingredientName: string, productType: ProductType, ctx: AnalysisContext): Promise<IngredientAnalysis> {
     const key = this.analysisKey(ingredientName, productType);
     const pending = this.inFlight.get(key);
     if (pending) {
+      ctx.run.counts.coalesced += 1;
       console.debug(`Coalescing concurrent analysis for "${ingredientName}" (${productType})`);
       return pending;
     }
@@ -182,24 +241,32 @@ export class AIVettingService {
     }
 
     const promise = (isFoodContext
-      ? this.analyzeFoodIngredient(this.neutralAdditiveName(ingredientName), productType)
-      : this.analyzeCosmeticIngredient(ingredientName, productType)
+      ? this.analyzeFoodIngredient(this.neutralAdditiveName(ingredientName), productType, ctx)
+      : this.analyzeCosmeticIngredient(ingredientName, productType, ctx)
     ).finally(() => this.inFlight.delete(key));
 
     this.inFlight.set(key, promise);
     return promise;
   }
 
-  // Food / supplement pipeline: FoodSafetyService → food-targeted research → AI with food prompt
-  private async analyzeFoodIngredient(ingredientName: string, productType: ProductType): Promise<IngredientAnalysis> {
-    // Step 1: E-number/INS lookup or regulatory database search
-    const foodData = await this.foodSafetyService.lookupFoodIngredient(ingredientName);
+  // Food / supplement pipeline: FoodSafetyService -> food-targeted research -> AI with food prompt
+  private async analyzeFoodIngredient(
+    ingredientName: string,
+    productType: ProductType,
+    ctx: AnalysisContext = { run: new PipelineRun("adhoc") }
+  ): Promise<IngredientAnalysis> {
+    ctx.run.counts.fresh += 1;
 
-    // Step 2: Research fallback (FSSAI/FDA/PubMed targeted) — only if food service found nothing
+    // Step 1: E-number/INS lookup (registry only: it never searches the web)
+    const foodData = await this.foodSafetyService.lookupFoodIngredient(ingredientName);
+    // A registry status is authoritative: it survives a provider failure
+    const authoritative = !!foodData.status;
+
+    // Step 2: Research fallback (FSSAI/FDA/PubMed targeted) - only if food service found nothing
     let researchSources: ResearchResult[] = [];
     if (!foodData.found && this.researchService) {
       console.debug(`Food safety data unavailable for "${ingredientName}", searching regulatory sources...`);
-      researchSources = await this.researchService.searchIngredient(ingredientName, "food");
+      researchSources = await this.researchService.searchIngredient(ingredientName, "food", ctx.run);
     }
 
     // Ground additive chemistry: when the registry identified this additive
@@ -220,118 +287,194 @@ export class AIVettingService {
     }
 
     // Step 3: AI analysis with food-specific prompt
-    let aiAnalysis: Partial<IngredientAnalysis> = {};
-    if (this.aiProvider) {
-      try {
-        aiAnalysis = await this.aiProvider.analyzeIngredient(
-          ingredientName,
-          { found: false, score: null, concerns: [] }, // EWG data not relevant for food
-          researchSources,
-          productType
-        );
-      } catch (error) {
-        console.error(`Error analyzing food ingredient ${ingredientName}:`, error);
-      }
-    }
+    const p = await this.callProvider(
+      ctx,
+      ingredientName,
+      { found: false, score: null, concerns: [] }, // EWG data not relevant for food
+      researchSources,
+      productType,
+      authoritative
+    );
+    const ai = p.ok ? p.ai : null;
 
-    // Step 4: Combine results — E-number/regulatory data takes precedence over AI status
-    const finalStatus: SafetyStatus = foodData.status || aiAnalysis.status || "caution";
+    // Step 4: Combine results - E-number/regulatory data takes precedence over AI status
+    const finalStatus: SafetyStatus = foodData.status || (ai ? ai.status : "caution");
     const sourceUrl = foodData.url || `https://fdc.nal.usda.gov/food-search?query=${encodeURIComponent(ingredientName)}`;
 
     const result: IngredientAnalysis = {
       name: ingredientName,
       status: finalStatus,
-      rationale: aiAnalysis.rationale || this.buildFoodRationale(ingredientName, foodData, finalStatus),
-      description: aiAnalysis.description || this.buildFoodDescription(ingredientName, finalStatus),
-      edgeCases: aiAnalysis.edgeCases || (foodData.concerns.length > 0 ? foodData.concerns.join("; ") : "No specific concerns at normal dietary levels."),
+      rationale: (ai && ai.rationale) || this.buildFoodRationale(ingredientName, foodData, finalStatus),
+      description: (ai && ai.description) || this.buildFoodDescription(ingredientName, finalStatus),
+      edgeCases: (ai && ai.edgeCases) || (foodData.concerns.length > 0 ? foodData.concerns.join("; ") : "No specific concerns at normal dietary levels."),
       sourceUrl,
       // 0.85 only for an authoritative registry status; a research hit
       // without a status must not inflate a blind AI verdict past the
       // publish (0.7) gate.
-      confidence: foodData.status ? 0.85 : (aiAnalysis.confidence || 0.5),
+      confidence: authoritative ? 0.85 : ((ai && ai.confidence) || 0.5),
       ewgScore: null, // EWG score is not applicable for food ingredients
       productType,
       researchSources: researchSources.length > 0 ? researchSources : undefined,
     };
 
-    // Step 5: Cache result with (ingredient_name, product_type) composite key
-    await this.cacheResult(ingredientName, productType, result);
-    return result;
+    // Step 5: Cache a real verdict only, with (ingredient_name, product_type) composite key
+    return this.finalize(ctx, ingredientName, productType, result, { authoritative, cacheable: p.ok && !(ai && ai.degraded) });
   }
 
-  // Cosmetic / personal_care / unknown pipeline: EWG → research → AI with cosmetic prompt
-  private async analyzeCosmeticIngredient(ingredientName: string, productType: ProductType): Promise<IngredientAnalysis> {
-    // Step 1: EWG Skin Deep
-    const ewgData = await this.ewgService.searchIngredient(ingredientName);
+  // Cosmetic / personal_care / unknown pipeline: EWG -> research -> AI with cosmetic prompt
+  private async analyzeCosmeticIngredient(
+    ingredientName: string,
+    productType: ProductType,
+    ctx: AnalysisContext = { run: new PipelineRun("adhoc") }
+  ): Promise<IngredientAnalysis> {
+    ctx.run.counts.fresh += 1;
+
+    // Step 1: EWG Skin Deep (off unless EWG_LOOKUP=true; then "not looked up")
+    const ewgData = await this.ewgService.searchIngredient(ingredientName, ctx.run);
 
     let status: SafetyStatus | null = null;
     if (ewgData.score !== null) {
       status = EWGService.getStatusFromScore(ewgData.score) || null;
     }
+    // A usable EWG score is authoritative: it survives a provider failure
+    const authoritative = !!status;
 
     const ewgDataUnavailable = !ewgData.found || ewgData.score === null;
 
-    // Step 2: Research fallback — only when EWG has no data
+    // Step 2: Research fallback - only when EWG has no data
     let researchSources: ResearchResult[] = [];
 
     if (ewgDataUnavailable && this.researchService) {
       console.debug(`EWG data unavailable for "${ingredientName}", searching research sources...`);
-      researchSources = await this.researchService.searchIngredient(ingredientName);
+      researchSources = await this.researchService.searchIngredient(ingredientName, "cosmetic", ctx.run);
     } else if (ewgData.found && ewgData.score !== null) {
       console.debug(`EWG data available for "${ingredientName}" (score: ${ewgData.score}), skipping research to save API quota.`);
     }
 
     // Step 3: AI analysis with cosmetic prompt
-    let aiAnalysis: Partial<IngredientAnalysis> = {};
-    if (this.aiProvider) {
-      try {
-        aiAnalysis = await this.aiProvider.analyzeIngredient(
-          ingredientName,
-          ewgData,
-          researchSources,
-          productType
-        );
-      } catch (error) {
-        console.error(`Error analyzing cosmetic ingredient ${ingredientName} with ${this.providerType}:`, error);
-      }
-    }
+    const p = await this.callProvider(ctx, ingredientName, ewgData, researchSources, productType, authoritative);
+    const ai = p.ok ? p.ai : null;
 
     // Step 4: Prefer EWG status if available
-    const finalStatus: SafetyStatus = status || aiAnalysis.status || "caution";
+    const finalStatus: SafetyStatus = status || (ai ? ai.status : "caution");
 
     const result: IngredientAnalysis = {
       name: ingredientName,
       status: finalStatus,
-      rationale: aiAnalysis.rationale || this.buildRationaleFromEWG(ewgData, finalStatus),
-      description: aiAnalysis.description || this.buildDefaultDescription(ingredientName, finalStatus),
-      edgeCases: aiAnalysis.edgeCases || this.buildDefaultEdgeCases(ingredientName, finalStatus),
+      rationale: (ai && ai.rationale) || this.buildRationaleFromEWG(ewgData, finalStatus),
+      description: (ai && ai.description) || this.buildDefaultDescription(ingredientName, finalStatus),
+      edgeCases: (ai && ai.edgeCases) || this.buildDefaultEdgeCases(ingredientName, finalStatus),
       sourceUrl: ewgData.url,
-      // High confidence only when a usable EWG score backs the verdict —
+      // High confidence only when a usable EWG score backs the verdict -
       // found-but-scoreless must NOT inflate a blind AI verdict to 0.9, or it
       // sails past the publish gates (the food path and the batch path
       // already key on authoritative status).
-      confidence: status ? 0.9 : (aiAnalysis.confidence || 0.5),
+      confidence: authoritative ? 0.9 : ((ai && ai.confidence) || 0.5),
       ewgScore: ewgData.score,
       productType,
       researchSources: researchSources.length > 0 ? researchSources : undefined,
       suggestedMatches: ewgData.suggestedMatches,
     };
 
-    // Step 5: Cache result
-    await this.cacheResult(ingredientName, productType, result);
-    return result;
+    // Step 5: Cache a real verdict only
+    return this.finalize(ctx, ingredientName, productType, result, { authoritative, cacheable: p.ok && !(ai && ai.degraded) });
+  }
+
+  /**
+   * The one provider call of a fresh analysis. Resolves with the verdict, or
+   * with { ok: false } when there is none but the caller holds an
+   * AUTHORITATIVE status (registry / EWG score) that still stands; throws
+   * AnalysisProviderError when there is neither. Every outcome is recorded on
+   * the run, and a failure that will repeat (rate limit, 401/403, every model
+   * gone, three transient failures in a row) stops the run.
+   */
+  private async callProvider(
+    ctx: AnalysisContext,
+    name: string,
+    ewgData: any,
+    sources: ResearchResult[],
+    productType: ProductType,
+    authoritative: boolean
+  ): Promise<{ ok: true; ai: ProviderVerdict } | { ok: false; kind: string }> {
+    const run = ctx.run;
+    if (!this.aiProvider) {
+      run.markOff("provider");
+      return this.noVerdict(run, name, "not_configured", authoritative, false);
+    }
+    if (!run.allows("provider")) {
+      run.skip("provider");
+      return this.noVerdict(run, name, "run_stopped", authoritative, true);
+    }
+    try {
+      const ai = await this.aiProvider.analyzeIngredient(name, ewgData, sources, productType);
+      run.report("provider", "ok");
+      run.addUsage(ai.usage);
+      if (ai.degraded) run.counts.degraded += 1;
+      return { ok: true, ai };
+    } catch (error) {
+      const c = this.recordProviderFailure(run, error);
+      console.error(`[ai] no verdict for "${name}" (${c.kind}) with ${this.providerType}:`, error);
+      return this.noVerdict(run, name, c.kind, authoritative, run.stoppedBy !== null && run.stoppedBy !== "deadline", error);
+    }
+  }
+
+  /** Classify a provider failure and record it on the run: counters, a layer failure, a stop. */
+  private recordProviderFailure(run: PipelineRun, error: unknown): ReturnType<typeof classifyProviderError> {
+    const c = classifyProviderError(error);
+    run.providerErrors[c.kind] += 1;
+    // A truncated or unusable answer still spent tokens
+    run.addUsage((error as { usage?: ProviderUsage } | null)?.usage);
+    run.report("provider", c.outcome, { status: statusOf(error), reason: c.kind });
+    if (c.stop) run.stop(c.stop);
+    else if (!run.allows("provider")) run.stop("provider_unavailable"); // the third transient failure in a row
+    return c;
+  }
+
+  private noVerdict(
+    run: PipelineRun,
+    name: string,
+    kind: string,
+    authoritative: boolean,
+    stopRun: boolean,
+    cause?: unknown
+  ): { ok: false; kind: string } {
+    run.fallback("provider");
+    // The registry/EWG status still stands; finalize() will not cache it
+    if (authoritative) return { ok: false, kind };
+    throw new AnalysisProviderError(name, kind, stopRun, cause);
+  }
+
+  /**
+   * The single write point of a fresh analysis. A row is cached only for a
+   * real verdict (D0: never a provider failure, degraded output or an
+   * authoritative-only fallback with template text); anything else is
+   * counted as not cached. `authoritative` is unused here and kept for the
+   * verdict lock and the INS validator, which hook in at this point.
+   */
+  private async finalize(
+    ctx: AnalysisContext,
+    name: string,
+    productType: ProductType,
+    fresh: IngredientAnalysis,
+    o: { authoritative: boolean; cacheable: boolean }
+  ): Promise<IngredientAnalysis> {
+    if (o.cacheable) await this.cacheResult(name, productType, fresh);
+    else ctx.run.counts.notCached += 1;
+    return fresh;
   }
 
   /**
    * Batch path: enrich each uncached ingredient with local authoritative data
    * (additive registry for food, EWG for cosmetic), analyze all of them in one
    * provider call, apply the same status-precedence rules as the sequential
-   * path, cache, and return a map keyed by normalized name.
-   * Throws on any failure — the caller falls back to sequential analysis.
+   * path, cache, and return a map keyed by normalized name. A degraded item is
+   * left out of the map (and not cached) so the sequential loop analyzes it
+   * alone. Throws on any failure - the caller falls back to sequential analysis.
    */
-  private async analyzeUncachedBatch(names: string[], productType: ProductType): Promise<Map<string, IngredientAnalysis>> {
+  private async analyzeUncachedBatch(names: string[], productType: ProductType, ctx: AnalysisContext): Promise<Map<string, IngredientAnalysis>> {
     const provider = this.aiProvider;
     if (!(provider instanceof GroqProvider)) throw new Error("Batch analysis requires the Groq provider");
+    const run = ctx.run;
     const isFood = productType === "food" || productType === "supplement";
 
     const items: Array<{ name: string; key: string; context?: string; foodData?: FoodSafetyData; ewgData?: EWGIngredientData }> = [];
@@ -350,7 +493,7 @@ export class AIVettingService {
             : undefined,
         });
       } else {
-        const ewgData = await this.ewgService.searchIngredient(name);
+        const ewgData = await this.ewgService.searchIngredient(name, run);
         items.push({
           name,
           key: analysisCacheKey(name),
@@ -360,15 +503,31 @@ export class AIVettingService {
       }
     }
 
-    const analyses = await provider.analyzeIngredientsBatch(
-      items.map(({ name, context }) => ({ name, context })),
-      productType
-    );
+    let analyses: ProviderVerdict[] & { usage?: ProviderUsage };
+    try {
+      analyses = await provider.analyzeIngredientsBatch(
+        items.map(({ name, context }) => ({ name, context })),
+        productType
+      );
+    } catch (error) {
+      // Same bookkeeping as callProvider: a rate limit or a 401 stops the run
+      // here, and the sequential fallback then refuses to start any call
+      this.recordProviderFailure(run, error);
+      throw error;
+    }
+    run.report("provider", "ok");
+    run.addUsage(analyses.usage);
 
     const map = new Map<string, IngredientAnalysis>();
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       const a = analyses[i];
+      if (a.degraded) {
+        // A coerced answer is never cached; the sequential loop analyzes it alone
+        run.counts.degraded += 1;
+        continue;
+      }
+      run.counts.fresh += 1;
       const authoritativeStatus: SafetyStatus | null = isFood
         ? item.foodData?.status ?? null
         : item.ewgData && item.ewgData.score !== null
@@ -389,9 +548,7 @@ export class AIVettingService {
         productType,
       };
 
-      await this.cacheResult(item.name, productType, result);
-
-      map.set(item.key, result);
+      map.set(item.key, await this.finalize(ctx, item.name, productType, result, { authoritative: !!authoritativeStatus, cacheable: true }));
     }
     return map;
   }
@@ -438,13 +595,20 @@ export class AIVettingService {
    * caller skips the product cleanly instead of being killed by the platform.
    * Already-analyzed ingredients stay cached, so a retried product resumes
    * further along each day (self-healing).
+   *
+   * `opts.run` carries the run's sticky failures and telemetry (default: a
+   * fresh ad hoc run). Once the run is stopped by the provider (rate limit,
+   * 401/403, every model gone, repeated failures) the next fresh analysis
+   * throws AnalysisProviderError with stopRun=true instead of calling the
+   * provider again; cache hits and generic declarations are still served.
    */
   async analyzeIngredients(
     ingredientNames: string[],
     productType: ProductType = "cosmetic",
-    opts: { deadlineAt?: number; reserveMs?: number } = {}
+    opts: { deadlineAt?: number; reserveMs?: number; run?: PipelineRun } = {}
   ): Promise<IngredientAnalysis[]> {
     if (ingredientNames.length === 0) return [];
+    const run = opts.run || new PipelineRun("adhoc");
     const reserveMs = opts.reserveMs ?? AIVettingService.FRESH_ANALYSIS_RESERVE_MS;
     const deadlineExceeded = (afterMs = 0) =>
       opts.deadlineAt !== undefined && Date.now() + afterMs > opts.deadlineAt - reserveMs;
@@ -476,9 +640,9 @@ export class AIVettingService {
         return !(hit && (!this.analysisService || !this.analysisService.shouldRefreshAnalysis(hit)));
       });
 
-      if (uncachedNames.length >= 4 && uncachedNames.length <= 12 && !deadlineExceeded()) {
+      if (uncachedNames.length >= 4 && uncachedNames.length <= 12 && !deadlineExceeded() && run.allows("provider")) {
         try {
-          const fresh = await this.analyzeUncachedBatch(uncachedNames, productType);
+          const fresh = await this.analyzeUncachedBatch(uncachedNames, productType, { run });
           fresh.forEach((analysis, key) => cached.set(key, analysis));
           console.log(`✅ Batch-analyzed ${fresh.size} ingredients in one call`);
         } catch (error) {
@@ -503,18 +667,21 @@ export class AIVettingService {
         // Fixed verdict (E1.12), ahead of the cache so a stale AI row for it
         // (scored ~0.2) is never served; computed, never cached (see
         // analyzeIngredient)
+        run.counts.generic += 1;
         analysis = generic;
       } else if (isCacheHit) {
         // A hit is keyed by canonical name ("ins 211", "sugar") — possibly
         // written by a product that worded it differently. Show THIS label's
         // wording (was the lowercased key: "sugar" beside "Sugar", E4.7).
+        run.counts.cacheHits += 1;
         analysis = { ...hit!, name };
       } else {
+        this.assertRunMayContinue(name, run);
         if (deadlineExceeded()) {
           throw new AnalysisDeadlineError(analyses.length, ingredientNames.length);
         }
         // A coalesced or wording-neutral result carries THIS label's wording
-        analysis = { ...(await this.analyzeFresh(name, productType)), name };
+        analysis = { ...(await this.analyzeFresh(name, productType, { run })), name };
         // Duplicate names later in the list reuse this result instead of
         // paying for a second AI call.
         cached.set(cacheKey, analysis);

@@ -17,7 +17,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { FoodSafetyService } from "../../server/services/foodSafetyService.js";
-import { AIVettingService, IngredientAnalysis } from "../../server/services/aiVettingService.js";
+import { AIVettingService } from "../../server/services/aiVettingService.js";
+import { PipelineRun } from "../../server/services/pipelineRun.js";
 
 const { createMock } = vi.hoisted(() => ({ createMock: vi.fn() }));
 vi.mock("groq-sdk", () => ({
@@ -408,6 +409,72 @@ describe("batch analysis (BATCH_ANALYSIS=true)", () => {
     expect(results[0].confidence).toBe(0.5);
     expect(results[0].edgeCases).toBe("none");
     expect(fakeAnalysisService.upsertAnalysis).toHaveBeenCalledTimes(4);
+  });
+
+  it("leaves a degraded batch item uncached and analyzes it alone in the sequential loop", async () => {
+    const { service, fakeAnalysisService } = buildService();
+    (service as any).aiProvider = new GroqProvider("fake-key");
+    const run = new PipelineRun("t");
+
+    const names = ["mystery herb one", "mystery herb two", "mystery herb three", "mystery herb four"];
+    createMock
+      .mockResolvedValueOnce({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                // Item 2 has an invalid status: coerced to caution and flagged degraded
+                results: names.map((n, i) => ({
+                  name: n,
+                  status: i === 1 ? "trust_me" : "safe",
+                  rationale: `${n} batch rationale`,
+                  description: "d",
+                  edgeCases: "none",
+                  confidence: 0.8,
+                })),
+              }),
+            },
+          },
+        ],
+      })
+      .mockResolvedValue({
+        choices: [
+          { message: { content: JSON.stringify({ status: "caution", rationale: "sequential rationale", description: "d", edgeCases: "e", confidence: 0.7 }) } },
+        ],
+      });
+
+    const results = await service.analyzeIngredients(names, "food", { run });
+
+    // 1 batch call + ONE sequential call, for the degraded item only
+    expect(createMock).toHaveBeenCalledTimes(2);
+    expect(results[0].rationale).toBe("mystery herb one batch rationale");
+    expect(results[1].rationale).toBe("sequential rationale");
+    // Four rows were written; none is the coerced batch answer
+    const written = fakeAnalysisService.upsertAnalysis.mock.calls.map((c: any[]) => c[2].rationale);
+    expect(written).toHaveLength(4);
+    expect(written).toContain("sequential rationale");
+    expect(written).not.toContain("mystery herb two batch rationale");
+    expect(run.counts.degraded).toBe(1);
+  });
+
+  it("a rate limit on the batch call stops the run: the sequential fallback starts no call", async () => {
+    const { service, fakeAnalysisService } = buildService();
+    (service as any).aiProvider = new GroqProvider("fake-key");
+    const run = new PipelineRun("t");
+    // A Retry-After far beyond any wait we would accept: fail fast, no retry loop
+    createMock.mockRejectedValue(Object.assign(new Error("429 Rate limit reached"), { status: 429, headers: { "retry-after": "3600" } }));
+
+    const names = ["mystery herb one", "mystery herb two", "mystery herb three", "mystery herb four"];
+    await expect(service.analyzeIngredients(names, "food", { run })).rejects.toMatchObject({
+      provider: true,
+      stopRun: true,
+      kind: "run_stopped_rate_limit",
+    });
+
+    expect(createMock).toHaveBeenCalledTimes(1); // the batch call only
+    expect(run.stoppedBy).toBe("rate_limit");
+    expect(run.toJSON().providerErrors.rate_limit).toBe(1);
+    expect(fakeAnalysisService.upsertAnalysis).not.toHaveBeenCalled();
   });
 });
 
