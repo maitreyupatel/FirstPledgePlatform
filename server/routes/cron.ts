@@ -26,8 +26,8 @@ import {
   type QueueRunCounts,
 } from "../services/ingestTelemetry";
 import { evaluatePublishGate, ingredientInputsFromAnalyses } from "../services/publishGate";
-import { analysisCacheKey } from "../utils/cacheKey";
-import { genericDeclarationVerdict } from "../services/genericDeclarations";
+import { cacheWindows, planRefresh, type IngredientRef, type StaleRow } from "../services/cacheRefresh";
+import { withForcedRefresh } from "../services/analysisContext";
 import type { ProductType } from "@shared/types";
 
 function offSourceToProductType(source: "food" | "beauty"): ProductType {
@@ -415,23 +415,21 @@ export function buildCronRouter(
     const supabase = getStaleRefreshClient(supabaseUrl, supabaseKey);
     const runId = await startRun("refresh-stale-ingredients", req);
 
-    const refreshDays = parseInt(process.env.INGREDIENT_REFRESH_DAYS ?? "30", 10);
-    const cutoff = new Date(Date.now() - refreshDays * 24 * 60 * 60 * 1000).toISOString();
+    const windows = cacheWindows(process.env);
+    const cutoff = new Date(Date.now() - windows.refreshDays * 24 * 60 * 60 * 1000).toISOString();
     const { stopAfterMs, fetchLimit } = computeRefreshBudget(process.env.CRON_BUDGET_MS);
 
-    // A row whose name is not its own cache key was written under an older
-    // key scheme ("preservative-e211", now "ins 211"). Nothing reads it any
-    // more, and refreshing it only rewrites the canonical row, so it would
-    // stay the "oldest stale" row forever. Page past such rows until enough
-    // real ones are collected — a fixed over-fetch would eventually be all
-    // legacy rows and refresh nothing while reporting ok (review round 2).
-    type StaleRow = { ingredient_name: string; product_type: string };
-    const staleRows_: StaleRow[] = [];
-    const PAGE = Math.max(fetchLimit * 3, 30);
-    for (let page = 0; page < 10 && staleRows_.length < fetchLimit; page++) {
+    // Every row past the refresh window, oldest first (bounded: 5 pages of
+    // 1000). Which of them to renew, and in what order, is planRefresh's job.
+    // It also skips the rows that would stay "oldest stale" for good: legacy
+    // keys ("preservative-e211", now "ins 211") and generic declarations
+    // (fixed verdict, never cached) are never rewritten by a refresh.
+    const PAGE = 1000;
+    const due: StaleRow[] = [];
+    for (let page = 0; page < 5; page++) {
       const { data: rows, error } = await supabase
         .from("ingredient_analyses")
-        .select("ingredient_name, product_type")
+        .select("ingredient_name, product_type, last_analyzed_at")
         .lt("last_analyzed_at", cutoff)
         .order("last_analyzed_at", { ascending: true })
         .range(page * PAGE, page * PAGE + PAGE - 1);
@@ -442,20 +440,33 @@ export function buildCronRouter(
         return;
       }
       const batch = (rows ?? []) as StaleRow[];
-      for (const row of batch) {
-        if (staleRows_.length >= fetchLimit) break;
-        if (analysisCacheKey(row.ingredient_name) !== row.ingredient_name) continue;
-        // A generic declaration has a fixed verdict that is never cached, so
-        // its old row is never rewritten and would stay "oldest" for good
-        if (genericDeclarationVerdict(row.ingredient_name, row.product_type as ProductType)) continue;
-        staleRows_.push(row);
-      }
-      if (batch.length < PAGE) break; // no more stale rows
+      for (let i = 0; i < batch.length; i++) due.push(batch[i]);
+      if (batch.length < PAGE) break; // no more due rows
     }
-    console.log(`[cron/refresh-stale-ingredients] ${staleRows_.length} stale ingredients to refresh`);
 
-    if (staleRows_.length === 0) {
-      await finishRun(runId, "ok");
+    // Which due rows any stored product uses. Fail-open: without it the plan
+    // falls back to oldest first, which is what this cron always did.
+    let refs: IngredientRef[] | null = null;
+    try {
+      refs = await getStorage().ingredientReferences();
+    } catch (err) {
+      console.warn(
+        "[cron/refresh-stale-ingredients] ingredient references unavailable, refreshing oldest first:",
+        err instanceof Error ? err.message : err
+      );
+    }
+    const plan = planRefresh(due, refs, fetchLimit, Date.now());
+    const planDetail = {
+      mode: plan.mode,
+      due: plan.due,
+      skipped: plan.skipped,
+      reuseDays: windows.reuseDays,
+      refreshDays: windows.refreshDays,
+    };
+    console.log(`[cron/refresh-stale-ingredients] ${plan.picks.length} of ${due.length} due ingredients to refresh (${plan.mode})`);
+
+    if (plan.picks.length === 0) {
+      await finishRun(runId, "ok", {}, { plan: planDetail });
       res.json({ refreshed: 0, message: "No stale ingredients" });
       return;
     }
@@ -464,7 +475,7 @@ export function buildCronRouter(
     const failed: string[] = [];
     const refreshStartMs = Date.now();
 
-    for (const row of staleRows_) {
+    for (const row of plan.picks) {
       // Elapsed-time guard: never START a refresh that couldn't finish its
       // worst case (compound + verification + retries) inside the budget —
       // being killed mid-write is the failure mode this protects against.
@@ -474,7 +485,9 @@ export function buildCronRouter(
       }
       try {
         const pt = (row.product_type || "cosmetic") as ProductType;
-        await aiVettingService.analyzeIngredient(row.ingredient_name, pt);
+        // Forced: a row younger than the ingest reuse window would otherwise
+        // come straight back from the cache while this run reports it renewed
+        await withForcedRefresh(() => aiVettingService.analyzeIngredient(row.ingredient_name, pt));
         refreshed.push(`${row.ingredient_name} (${pt})`);
       } catch (err) {
         console.error(`[cron/refresh-stale] Failed for "${row.ingredient_name}":`, err);
@@ -483,7 +496,7 @@ export function buildCronRouter(
     }
 
     const refreshCounts = { refreshed: refreshed.length, failed: failed.length };
-    await finishRun(runId, ingestOutcome(refreshCounts), refreshCounts, { refreshed, failed });
+    await finishRun(runId, ingestOutcome(refreshCounts), refreshCounts, { refreshed, failed, plan: planDetail });
     res.json({ refreshed: refreshed.length, failed: failed.length, names: refreshed });
   });
 

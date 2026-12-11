@@ -17,6 +17,7 @@ import {
 import { SupabaseStorage } from "./storage/supabaseStorage";
 import { buildSourceUrl as buildEwgSourceUrl } from "./utils/ewgUrlBuilder";
 import { AIVettingService } from "./services/aiVettingService";
+import { withForcedRefresh } from "./services/analysisContext";
 import { CitationService } from "./services/citationService";
 import { FSSAI_LABELLING_URL } from "./services/genericDeclarations";
 import { requireAuth, optionalAuth } from "./middleware/auth";
@@ -507,7 +508,13 @@ app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, async (req
     if (!typeParam.success) {
       return res.status(400).json({ error: "Invalid productType" });
     }
-    const analysis = await aiVettingService.analyzeIngredient(req.params.name, typeParam.data);
+    // Forced: the cache would otherwise answer for any row inside the ingest
+    // reuse window (INGEST_REUSE_DAYS), and an admin who presses refresh
+    // expects a fresh analysis. (Local consts: the module-level service
+    // variable is not narrowed inside the closure.)
+    const ai = aiVettingService;
+    const type = typeParam.data;
+    const analysis = await withForcedRefresh(() => ai.analyzeIngredient(req.params.name, type));
     res.json(analysis);
   } catch (error) {
     console.error("Error refreshing analysis:", error);

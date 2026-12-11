@@ -10,6 +10,7 @@ import type {
   IngestRunRecord,
   IngestTrigger,
 } from "../services/ingestTelemetry.js";
+import type { IngredientRef } from "../services/cacheRefresh.js";
 import {
   Ingredient,
   Product,
@@ -260,6 +261,47 @@ export class SupabaseStorage {
     } catch {
       return [];
     }
+  }
+
+  /**
+   * Every stored product's ingredient lines with the product's status and
+   * type: the weekly refresh ranks cache rows by it (rows used by published
+   * products first). Paged (Supabase caps a response at 1000 rows by default);
+   * two plain queries, no embedding. THROWS on a failed read, so the caller
+   * can tell "no references" from "unreadable" and fall back to oldest-first.
+   */
+  async ingredientReferences(): Promise<IngredientRef[]> {
+    const PAGE = 1000;
+    const byId: { [id: string]: { published: boolean; productType: string } } = {};
+    for (let page = 0; page < 20; page++) {
+      const { data, error } = await this.supabase
+        .from("products")
+        .select("id, status, product_type")
+        .order("id", { ascending: true })
+        .range(page * PAGE, page * PAGE + PAGE - 1);
+      if (error) throw new Error(`ingredientReferences (products) failed: ${error.message}`);
+      const rows = (data ?? []) as Array<{ id: string; status: string; product_type: string }>;
+      rows.forEach((p) => {
+        byId[p.id] = { published: p.status === "published", productType: p.product_type };
+      });
+      if (rows.length < PAGE) break;
+    }
+    const out: IngredientRef[] = [];
+    for (let page = 0; page < 50; page++) {
+      const { data, error } = await this.supabase
+        .from("ingredients")
+        .select("product_id, name")
+        .order("id", { ascending: true })
+        .range(page * PAGE, page * PAGE + PAGE - 1);
+      if (error) throw new Error(`ingredientReferences (ingredients) failed: ${error.message}`);
+      const rows = (data ?? []) as Array<{ product_id: string; name: string }>;
+      rows.forEach((r) => {
+        const p = byId[r.product_id];
+        if (p) out.push({ name: r.name, productType: p.productType, published: p.published });
+      });
+      if (rows.length < PAGE) break;
+    }
+    return out;
   }
 
   /**
