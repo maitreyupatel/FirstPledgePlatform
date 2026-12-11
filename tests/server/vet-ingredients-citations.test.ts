@@ -12,6 +12,7 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import { FSSAI_LABELLING_URL } from "../../server/services/genericDeclarations";
+import { TEST_ADMIN_API_KEY } from "../fixtures/adminKey";
 
 const EFSA_URL = "https://www.efsa.europa.eu/en/efsajournal/pub/4366";
 const FDA_URL = "https://www.fda.gov/food/color-additives-questions-answers-consumers/color-additives-history";
@@ -63,14 +64,14 @@ const fetchMock = vi.fn(async (_url: unknown) => ({
 }));
 
 let app: any;
-const auth = { Authorization: "Bearer test-admin-key" };
+const auth = { Authorization: `Bearer ${TEST_ADMIN_API_KEY}` };
 
 beforeAll(async () => {
   Object.assign(process.env, {
     NODE_ENV: "production",
     SUPABASE_URL: "https://example.supabase.co",
     SUPABASE_SERVICE_ROLE_KEY: "service-key",
-    ADMIN_API_KEY: "test-admin-key",
+    ADMIN_API_KEY: TEST_ADMIN_API_KEY,
     AI_PROVIDER: "groq",
     GROQ_API_KEY: "test-groq-key", // truthy, so index.ts builds the (mocked) vetting service
     GOOGLE_API_KEY: "test-google-key", // both set: the old code then ran its citation lookup
