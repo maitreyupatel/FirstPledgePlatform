@@ -1,8 +1,8 @@
 import { ChevronDown, FlaskConical, Leaf, ShieldCheck } from "lucide-react";
 
 const TRUST_PILLS = [
-  { icon: FlaskConical, label: "AI-Verified" },
-  { icon: Leaf,         label: "Science-Backed" },
+  { icon: FlaskConical, label: "AI-rated" },
+  { icon: Leaf,         label: "Open data" },
   { icon: ShieldCheck,  label: "Transparent" },
 ];
 
@@ -111,8 +111,8 @@ export default function Hero() {
             animation: "fade-in 0.6s var(--ease-out) 500ms forwards",
           }}
         >
-          AI-powered ingredient safety reports backed by peer-reviewed scientific
-          research. Every ingredient analyzed, every source cited.
+          Safety ratings for every ingredient on the label, made mostly by AI, with a
+          link for each one so you can check it yourself.
         </p>
 
         {/* 5 — CTAs */}

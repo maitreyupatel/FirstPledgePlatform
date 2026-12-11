@@ -28,6 +28,7 @@ import { apiLimiter, cronLimiter } from "./middleware/rateLimit";
 import { buildCronRouter } from "./routes/cron";
 import { buildAdminReingestRouter } from "./routes/adminReingest";
 import { summarizeIngestRun } from "./services/ingestTelemetry";
+import { deriveHealthStatus, type HealthVerdict } from "./services/healthStatus";
 import { fromZodError } from "zod-validation-error";
 import {
   productCreateSchema,
@@ -207,17 +208,26 @@ app.get("/api/health", async (_req, res) => {
   // computation is 5 DB queries (E7.9).
   const now = Date.now();
   if (!healthMemo || now - healthMemo.at > 60_000) {
-    healthMemo = { at: now, body: await computeHealthBody(now) };
+    const body = await computeHealthBody(now);
+    healthMemo = { at: now, body, verdict: deriveHealthStatus(body) };
   }
-  res.json({ status: "ok", timestamp: new Date(now).toISOString(), ...healthMemo.body });
+  // Always HTTP 200: this is also the liveness probe. Monitors read the
+  // verdict: status "degraded" plus machine-readable reasons (healthStatus.ts).
+  const { status, reasons, warnings } = healthMemo.verdict;
+  res.json({ status, reasons, warnings, timestamp: new Date(now).toISOString(), ...healthMemo.body });
 });
 
-let healthMemo: { at: number; body: Record<string, unknown> } | null = null;
+type HealthBody = {
+  catalog: Record<string, unknown>;
+  ingest: ReturnType<typeof summarizeIngestRun> | { error: string } | null;
+};
 
-async function computeHealthBody(now: number): Promise<Record<string, unknown>> {
+let healthMemo: { at: number; body: HealthBody; verdict: HealthVerdict } | null = null;
+
+async function computeHealthBody(now: number): Promise<HealthBody> {
   // A failed read is reported as { error: "unavailable" }, never as an
   // absent field: "the DB is unreachable" must not look like "no run log
-  // yet" to the watch (review 2026-09-26). Liveness still answers ok.
+  // yet" to the watch (review 2026-09-26). The verdict marks it degraded.
   let catalog: Record<string, unknown>;
   try {
     // Freshness over ALL statuses (E4.10): a draft is a successful ingest,

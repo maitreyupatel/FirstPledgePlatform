@@ -29,7 +29,7 @@ const CONFIG = {
   },
   banned: {
     icon: OctagonX,
-    label: "Banned",
+    label: "Avoid",
     glassClass: "glass-banned",
     textColor: "text-safety-banned dark:text-safety-bannedDark",
     dotColor: "bg-safety-banned dark:bg-safety-bannedDark",

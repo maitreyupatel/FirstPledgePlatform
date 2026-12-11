@@ -4,6 +4,8 @@ import Header from "@/components/Header";
 import IngredientAccordion from "@/components/IngredientAccordion";
 import SafetyBadge from "@/components/SafetyBadge";
 import SafetyMeter from "@/components/SafetyMeter";
+import ProductAttribution from "@/components/ProductAttribution";
+import HowRatingsAreMade from "@/components/HowRatingsAreMade";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { ArrowLeft, ExternalLink } from "lucide-react";
@@ -158,6 +160,7 @@ export default function ProductDetail({ params }: ProductDetailParams) {
                       </p>
                     </>
                   )}
+                  <ProductAttribution imageUrl={product.imageUrl} />
                 </div>
               </div>
             </section>
@@ -170,7 +173,7 @@ export default function ProductDetail({ params }: ProductDetailParams) {
                     Ingredient Analysis
                   </h2>
                   <p className="text-sm text-muted-foreground max-w-xl leading-relaxed">
-                    Each ingredient includes AI-generated research with the source citation supporting its safety rating.
+                    The ratings and notes below are produced automatically, mostly by AI. A link marked "Search link" opens search results; it is not a source for the rating.
                   </p>
                 </div>
                 <span className="text-xs text-muted-foreground glass-subtle px-3 py-1.5 rounded-full">
@@ -178,6 +181,7 @@ export default function ProductDetail({ params }: ProductDetailParams) {
                 </span>
               </div>
               <IngredientAccordion ingredients={ingredients} />
+              <HowRatingsAreMade />
             </section>
           </div>
         )}
