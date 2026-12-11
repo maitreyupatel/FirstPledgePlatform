@@ -17,6 +17,10 @@ import {
 } from "../../server/utils/ingredientParser.js";
 import { namesLookAlike } from "../../server/utils/nameSimilarity.js";
 
+// Every service below is built with a no-op `sleep`: the OFF client spaces
+// requests 2 s apart per host, which these tests must not really wait for.
+// (Date coverage for the day-of-year rotation lives in off-discovery.test.ts.)
+
 describe("OpenFoodFactsService — India-only sourcing", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -32,7 +36,7 @@ describe("OpenFoodFactsService — India-only sourcing", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const service = new OpenFoodFactsService();
+    const service = new OpenFoodFactsService({ sleep: async () => {} });
     const products = await service.fetchDailyProducts(2);
 
     expect(products).toEqual([]);
@@ -74,7 +78,7 @@ describe("OpenFoodFactsService — India-only sourcing", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const service = new OpenFoodFactsService();
+    const service = new OpenFoodFactsService({ sleep: async () => {} });
     const products = await service.fetchDailyProducts(1);
 
     // Regardless of which source is primary today, the food product is found
@@ -114,7 +118,7 @@ describe("OpenFoodFactsService — India-only sourcing", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const service = new OpenFoodFactsService();
+    const service = new OpenFoodFactsService({ sleep: async () => {} });
     const checkExists = async (name: string) => /^eva mosturizing/i.test(name.trim());
     const products = await service.fetchDailyProducts(2, checkExists);
 
@@ -153,7 +157,7 @@ describe("OpenFoodFactsService — India-only sourcing", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const service = new OpenFoodFactsService();
+    const service = new OpenFoodFactsService({ sleep: async () => {} });
     const products = await service.fetchDailyProducts(3);
     const names = products.map((p) => p.name);
 
@@ -192,7 +196,7 @@ describe("OpenFoodFactsService — India-only sourcing", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const service = new OpenFoodFactsService();
+    const service = new OpenFoodFactsService({ sleep: async () => {} });
     const products = await service.fetchDailyProducts(3);
     const names = products.map((p) => p.name);
 
@@ -219,7 +223,7 @@ describe("OpenFoodFactsService — India-only sourcing", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const service = new OpenFoodFactsService();
+    const service = new OpenFoodFactsService({ sleep: async () => {} });
     const products = await service.fetchDailyProducts(2);
 
     expect(products.length).toBeGreaterThan(0);
@@ -258,7 +262,7 @@ describe("India baseline — GS1 890 barcode gate", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const service = new OpenFoodFactsService();
+    const service = new OpenFoodFactsService({ sleep: async () => {} });
     const products = await service.fetchDailyProducts(3);
     const names = products.map((p) => p.name);
 
