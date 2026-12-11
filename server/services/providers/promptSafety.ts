@@ -76,6 +76,12 @@ export interface ValidatedAnalysis {
   description: string;
   edgeCases: string;
   confidence: number;
+  /**
+   * The model's answer was unusable as written (status outside the whitelist,
+   * or no rationale) and was replaced by fail-safe defaults. Such a verdict
+   * may be shown for the product at hand but must never be cached.
+   */
+  degraded?: true;
 }
 
 const MAX_RATIONALE_LENGTH = 4000;
@@ -93,6 +99,8 @@ function asBoundedString(value: unknown, fallback: string, maxLength: number): s
  *    capped at 0.3 so downstream publish gates (>= 0.7) cannot pass on a
  *    malformed or manipulated response
  *  - confidence is clamped to [0, 1]; an explicit 0 is preserved
+ *  - an invalid status or a missing rationale marks the result `degraded`
+ *    (never cached by the pipeline)
  */
 export function validateAnalysisResult(
   parsed: any,
@@ -113,11 +121,16 @@ export function validateAnalysisResult(
     confidence = Math.min(confidence, 0.3);
   }
 
+  // No rationale means the "verdict" has nothing behind it: flag it like an
+  // invalid status (the caller shows it but does not cache it)
+  const rationaleOk = typeof parsed?.rationale === "string" && parsed.rationale.trim().length > 0;
+
   return {
     status,
     rationale: asBoundedString(parsed?.rationale, `${ingredientName} requires review.`, MAX_RATIONALE_LENGTH),
     description: asBoundedString(parsed?.description, defaultDescription, MAX_DESCRIPTION_LENGTH),
     edgeCases: asBoundedString(parsed?.edgeCases, "No specific edge cases known.", MAX_EDGE_CASES_LENGTH),
     confidence,
+    ...(statusValid && rationaleOk ? {} : { degraded: true as const }),
   };
 }

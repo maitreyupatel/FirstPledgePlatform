@@ -1,7 +1,7 @@
 import { Link, useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Edit2, Trash2, ArrowUpRight, CheckCircle } from "lucide-react";
+import { Edit2, Trash2, ArrowUpRight } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -16,7 +16,7 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
-import { useState, useEffect, useRef } from "react";
+import { useState } from "react";
 
 type SafetyStatus = "safe" | "caution" | "banned";
 
@@ -30,17 +30,10 @@ interface ProductCardProps {
   productStatus?: "draft" | "published";
 }
 
-// Map safety status to numeric score
-const SCORE_MAP: Record<SafetyStatus, number> = {
-  safe:    9.2,
-  caution: 6.1,
-  banned:  2.8,
-};
-
 const STATUS_LABEL: Record<SafetyStatus, string> = {
   safe:    "Safe",
   caution: "Caution",
-  banned:  "Banned",
+  banned:  "Avoid",
 };
 
 const STATUS_COLOR: Record<SafetyStatus, string> = {
@@ -48,37 +41,6 @@ const STATUS_COLOR: Record<SafetyStatus, string> = {
   caution: "#f59e0b",
   banned:  "#ef4444",
 };
-
-// Animated score bar
-function ScoreBar({ score, delay = 0 }: { score: number; delay?: number }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [animated, setAnimated] = useState(false);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting && !animated) {
-          setTimeout(() => setAnimated(true), delay);
-          observer.unobserve(el);
-        }
-      },
-      { threshold: 0.3 }
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [animated, delay]);
-
-  return (
-    <div ref={ref} className="score-bar">
-      <div
-        className="score-bar-fill"
-        style={{ transform: animated ? `scaleX(${score / 10})` : "scaleX(0)" }}
-      />
-    </div>
-  );
-}
 
 export default function ProductCard({
   id,
@@ -93,7 +55,6 @@ export default function ProductCard({
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
-  const score = SCORE_MAP[safetyStatus];
   const color = STATUS_COLOR[safetyStatus];
 
   const deleteMutation = useMutation({
@@ -149,65 +110,6 @@ export default function ProductCard({
             background: "linear-gradient(to top, rgba(8,12,16,0.6) 0%, transparent 50%)",
           }}
         />
-
-        {/* Top badges */}
-        <div
-          style={{
-            position: "absolute",
-            top: "0.75rem",
-            left: "0.75rem",
-            right: "0.75rem",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "flex-start",
-          }}
-        >
-          {/* VERIFIED badge */}
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.25rem",
-              padding: "0.25rem 0.625rem",
-              background: "rgba(0, 229, 200, 0.15)",
-              backdropFilter: "blur(12px)",
-              WebkitBackdropFilter: "blur(12px)",
-              border: "1px solid rgba(0, 229, 200, 0.30)",
-              borderRadius: "9999px",
-              fontFamily: "var(--font-body)",
-              fontSize: "0.65rem",
-              fontWeight: 700,
-              color: "var(--fp-teal-bright)",
-              letterSpacing: "0.06em",
-              textTransform: "uppercase",
-            }}
-          >
-            <CheckCircle size={10} />
-            Verified
-          </div>
-
-          {/* Safety score */}
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.25rem",
-              padding: "0.25rem 0.625rem",
-              background: "rgba(8, 12, 16, 0.75)",
-              backdropFilter: "blur(12px)",
-              WebkitBackdropFilter: "blur(12px)",
-              border: `1px solid ${color}40`,
-              borderRadius: "9999px",
-              fontFamily: "var(--font-display)",
-              fontSize: "0.7rem",
-              fontWeight: 800,
-              color,
-              letterSpacing: "-0.01em",
-            }}
-          >
-            {score} / 10
-          </div>
-        </div>
 
         {/* Admin draft badge */}
         {isAdmin && productStatus === "draft" && (
@@ -283,7 +185,7 @@ export default function ProductCard({
                 letterSpacing: "0.02em",
               }}
             >
-              Safety Score
+              Verdict
             </span>
             <span
               style={{
@@ -296,7 +198,6 @@ export default function ProductCard({
               {STATUS_LABEL[safetyStatus]}
             </span>
           </div>
-          <ScoreBar score={score} />
         </div>
 
         {/* CTA or Admin actions */}

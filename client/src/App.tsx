@@ -11,6 +11,8 @@ import ProductDetail from "@/pages/ProductDetail";
 import ProductCatalog from "@/pages/ProductCatalog";
 import AdminDashboard from "@/pages/AdminDashboard";
 import ProductForm from "@/pages/ProductForm";
+import Methodology from "@/pages/Methodology";
+import SiteFooter from "@/components/SiteFooter";
 import NotFound from "@/pages/not-found";
 import { useEffect } from "react";
 
@@ -68,6 +70,7 @@ function Router() {
       <Route path="/" component={Home} />
       <Route path="/products" component={ProductCatalog} />
       <Route path="/product/:id" component={ProductDetail} />
+      <Route path="/how-ratings-are-made" component={Methodology} />
       <Route path="/login" component={LoginForm} />
       <Route path="/admin">
         <ProtectedRoute requireAdmin>
@@ -141,6 +144,7 @@ function App() {
         <Toaster />
         <ErrorBoundary>
           <Router />
+          <SiteFooter />
         </ErrorBoundary>
       </TooltipProvider>
     </QueryClientProvider>

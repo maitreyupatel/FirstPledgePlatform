@@ -4,6 +4,7 @@ import type { ProductType } from "@shared/types";
 import { analysisCacheKey } from "../utils/cacheKey";
 import { cacheWindows } from "./cacheRefresh";
 import { isRefreshForced } from "./analysisContext";
+import { supabaseServerKey } from "../../shared/supabaseKeys";
 
 interface StoredAnalysis {
   id: string;
@@ -39,10 +40,10 @@ export class IngredientAnalysisService {
    */
   constructor(_legacyRefreshDays?: number) {
     const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const supabaseServiceRoleKey = supabaseServerKey();
 
     if (!supabaseUrl || !supabaseServiceRoleKey) {
-      throw new Error("Supabase URL and Service Role Key must be set in environment variables");
+      throw new Error("SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be set");
     }
 
     this.supabase = createClient(supabaseUrl, supabaseServiceRoleKey, {

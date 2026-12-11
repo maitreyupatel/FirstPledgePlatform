@@ -2,8 +2,8 @@
  * The publish gate — the single answer to "may this product go live without
  * a human?" Used by the daily ingest cron and the admin re-ingest, so a
  * repaired product is judged exactly like a freshly ingested one.
- * (server/scripts/bulkIngest.ts and trialIngest.ts still carry older,
- * weaker copies — backlog E1 gate unification.)
+ * (The bulkIngest/trialIngest scripts, which carried older and weaker copies,
+ * were deleted in the 2026-12 security hardening.)
  *
  * These gates caught every bad verdict in the Aug 2026 audit; strengthen
  * them, never bypass them.

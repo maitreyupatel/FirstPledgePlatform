@@ -71,7 +71,7 @@ export default function SafetyMeter({
         {[
           { label: "Safe", count: safeCount, color: "bg-safety-safe dark:bg-safety-safeDark", pct: safePercent },
           { label: "Caution", count: cautionCount, color: "bg-safety-caution dark:bg-safety-cautionDark", pct: cautionPercent },
-          { label: "Banned", count: bannedCount, color: "bg-safety-banned dark:bg-safety-bannedDark", pct: bannedPercent },
+          { label: "Avoid", count: bannedCount, color: "bg-safety-banned dark:bg-safety-bannedDark", pct: bannedPercent },
         ].map(({ label, count, color, pct }) => (
           <div key={label} className="glass-subtle rounded-xl p-2.5 flex flex-col gap-1">
             <div className="flex items-center gap-1.5">

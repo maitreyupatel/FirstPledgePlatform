@@ -6,14 +6,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 
-// Load environment variables
-dotenv.config();
+// Load .env for local runs, never under Vitest: the developer .env points at
+// PRODUCTION, and dotenv fills every key a test deleted or left unset.
+if (!process.env.VITEST) dotenv.config();
 
 import {
   VetIngredientResult,
   VetIngredientsRequest,
   SafetyStatus,
 } from "../shared/types";
+import { describeSupabaseKeys, keyKind, supabaseServerKey } from "../shared/supabaseKeys";
 import { SupabaseStorage } from "./storage/supabaseStorage";
 import { buildSourceUrl as buildEwgSourceUrl } from "./utils/ewgUrlBuilder";
 import { AIVettingService } from "./services/aiVettingService";
@@ -21,12 +23,14 @@ import { withForcedRefresh } from "./services/analysisContext";
 import { aggregateDiscovery, type DiscoverySummary } from "./services/ingestTelemetry";
 import { queueStats, decodeQueueNote, sourceOfQueueRow, QUEUE_MAX_ATTEMPTS } from "./services/ingestQueue";
 import { cacheWindows } from "./services/cacheRefresh";
-import { CitationService } from "./services/citationService";
-import { FSSAI_LABELLING_URL } from "./services/genericDeclarations";
 import { requireAuth, optionalAuth } from "./middleware/auth";
+import { jsonProduct, jsonText } from "./middleware/jsonBody";
+import { apiErrorHandler } from "./middleware/errorHandler";
+import { apiLimiter, cronLimiter } from "./middleware/rateLimit";
 import { buildCronRouter } from "./routes/cron";
 import { buildAdminReingestRouter } from "./routes/adminReingest";
 import { summarizeIngestRun } from "./services/ingestTelemetry";
+import { deriveHealthStatus, type HealthVerdict } from "./services/healthStatus";
 import { fromZodError } from "zod-validation-error";
 import {
   productCreateSchema,
@@ -42,7 +46,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT ?? 3000);
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
 
-// Initialize AI and Citation services
+// Initialize the AI vetting service
 // Default to Groq for generous free tier (14,400 requests/day, 30 requests/minute)
 const aiProviderType = (process.env.AI_PROVIDER || "groq") as "gemini" | "openai" | "groq";
 const geminiApiKey = process.env.GEMINI_API_KEY;
@@ -81,7 +85,6 @@ switch (aiProviderType) {
 }
 
 let aiVettingService: AIVettingService | null = null;
-let citationService: CitationService | null = null;
 
 try {
   if (aiApiKey) {
@@ -102,18 +105,9 @@ try {
   console.error("❌ Failed to initialize AI Vetting Service:", error);
 }
 
-try {
-  if (googleApiKey && googleCxId) {
-    citationService = new CitationService(googleApiKey, googleCxId);
-    console.log("✅ Citation Service initialized");
-  } else {
-    console.warn("⚠️  GOOGLE_API_KEY or GOOGLE_CX_ID not set. Citation search disabled.");
-  }
-} catch (error) {
-  console.error("❌ Failed to initialize Citation Service:", error);
-}
-
 const app = express();
+// No framework fingerprint in responses (2026-12 hardening)
+app.disable("x-powered-by");
 
 // Behind Vercel's proxy the client IP arrives in X-Forwarded-For. Without
 // trust proxy, express-rate-limit keys every request on the proxy IP —
@@ -144,10 +138,10 @@ function getStorage(): SupabaseStorage {
   try {
     console.log("Initializing Supabase storage...");
     console.log("SUPABASE_URL:", process.env.SUPABASE_URL ? "✅ Set" : "❌ Missing");
-    console.log("SUPABASE_SERVICE_ROLE_KEY:", process.env.SUPABASE_SERVICE_ROLE_KEY ? "✅ Set (length: " + process.env.SUPABASE_SERVICE_ROLE_KEY.length + ")" : "❌ Missing");
-    
-    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
-      const error = new Error("Missing required Supabase environment variables. Check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.");
+    const serverKey = supabaseServerKey();
+
+    if (!process.env.SUPABASE_URL || !serverKey) {
+      const error = new Error("Missing required Supabase environment variables. Check SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY).");
       storageInitError = error;
       throw error;
     }
@@ -184,7 +178,16 @@ app.use(
     credentials: true,
   }),
 );
-app.use(express.json());
+// No app-wide JSON parser: one ran before routing and before auth, so a
+// single anonymous request could crash the process (GHSA-27r3-jxmh-p828).
+// Routes that read req.body parse it themselves, after requireAuth
+// (middleware/jsonBody.ts).
+
+// Rate limits, per client IP (middleware/rateLimit.ts). After cors, so CORS
+// preflights are answered before any limiter. /api/health is exempt; cron
+// has its own, much lower limit.
+app.use("/api/cron", cronLimiter);
+app.use("/api", apiLimiter);
 
 app.get("/api/health", async (_req, res) => {
   // Catalog freshness rides along so external monitors can detect a silent
@@ -195,17 +198,26 @@ app.get("/api/health", async (_req, res) => {
   // computation is 5 DB queries (E7.9).
   const now = Date.now();
   if (!healthMemo || now - healthMemo.at > 60_000) {
-    healthMemo = { at: now, body: await computeHealthBody(now) };
+    const body = await computeHealthBody(now);
+    healthMemo = { at: now, body, verdict: deriveHealthStatus(body) };
   }
-  res.json({ status: "ok", timestamp: new Date(now).toISOString(), ...healthMemo.body });
+  // Always HTTP 200: this is also the liveness probe. Monitors read the
+  // verdict: status "degraded" plus machine-readable reasons (healthStatus.ts).
+  const { status, reasons, warnings } = healthMemo.verdict;
+  res.json({ status, reasons, warnings, timestamp: new Date(now).toISOString(), ...healthMemo.body });
 });
 
-let healthMemo: { at: number; body: Record<string, unknown> } | null = null;
+type HealthBody = {
+  catalog: Record<string, unknown>;
+  ingest: ReturnType<typeof summarizeIngestRun> | { error: string } | null;
+};
 
-async function computeHealthBody(now: number): Promise<Record<string, unknown>> {
+let healthMemo: { at: number; body: HealthBody; verdict: HealthVerdict } | null = null;
+
+async function computeHealthBody(now: number): Promise<HealthBody> {
   // A failed read is reported as { error: "unavailable" }, never as an
   // absent field: "the DB is unreachable" must not look like "no run log
-  // yet" to the watch (review 2026-09-26). Liveness still answers ok.
+  // yet" to the watch (review 2026-09-26). The verdict marks it degraded.
   let catalog: Record<string, unknown>;
   try {
     // Freshness over ALL statuses (E4.10): a draft is a successful ingest,
@@ -242,7 +254,7 @@ app.get("/api/debug/storage", (_req, res, next) => {
 }, (_req2, res) => {
   // This endpoint should never throw - it's for diagnostics
   const hasUrl = !!process.env.SUPABASE_URL;
-  const hasKey = !!process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const hasKey = !!supabaseServerKey();
   const storageReady = !!storage;
   const hasInitError = !!storageInitError;
   
@@ -270,8 +282,6 @@ app.get("/api/debug/storage", (_req, res, next) => {
     environment: {
       hasSupabaseUrl: hasUrl,
       hasServiceRoleKey: hasKey,
-      supabaseUrlLength: process.env.SUPABASE_URL?.length || 0,
-      serviceRoleKeyLength: process.env.SUPABASE_SERVICE_ROLE_KEY?.length || 0,
       nodeEnv: process.env.NODE_ENV || "not set",
       vercel: process.env.VERCEL || "not set"
     }
@@ -313,29 +323,14 @@ app.get("/api/products", optionalAuth, async (req, res) => {
     res.json(products);
   } catch (error) {
     console.error("Error in /api/products:", error);
-    const errorDetails = error instanceof Error ? {
-      message: error.message,
-      name: error.name,
-      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
-    } : { message: String(error) };
-    
-    // Check if it's a storage initialization error
-    if (error instanceof Error && error.message.includes("Supabase")) {
-      res.status(500).json({ 
-        error: "Database connection failed",
-        message: "Unable to connect to Supabase. Please check environment variables.",
-        details: {
-          hasSupabaseUrl: !!process.env.SUPABASE_URL,
-          hasServiceRoleKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
-          errorMessage: error.message
-        }
-      });
-    } else {
-      res.status(500).json({ 
-        error: "Failed to list products",
-        details: errorDetails
-      });
-    }
+    // Public endpoint: the error text (configuration names, storage messages)
+    // is for the server log and local development only.
+    res.status(500).json({
+      error: "Failed to list products",
+      ...(process.env.NODE_ENV === "development"
+        ? { details: error instanceof Error ? error.message : String(error) }
+        : {}),
+    });
   }
 });
 
@@ -355,15 +350,17 @@ app.get("/api/products/:id", optionalAuth, async (req, res) => {
     res.json(product);
   } catch (error) {
     console.error("Error fetching product:", error);
-    res.status(500).json({ 
+    res.status(500).json({
       error: "Failed to fetch product",
-      details: error instanceof Error ? error.message : String(error)
+      ...(process.env.NODE_ENV === "development"
+        ? { details: error instanceof Error ? error.message : String(error) }
+        : {}),
     });
   }
 });
 
 // Admin routes (auth required)
-app.post("/api/products", requireAuth, async (req, res) => {
+app.post("/api/products", requireAuth, jsonProduct, async (req, res) => {
   const parsed = productCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -387,7 +384,7 @@ app.post("/api/products", requireAuth, async (req, res) => {
   }
 });
 
-app.patch("/api/products/:id", requireAuth, async (req, res) => {
+app.patch("/api/products/:id", requireAuth, jsonProduct, async (req, res) => {
   const parsed = productUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -473,6 +470,18 @@ app.post("/api/products/:id/merge", requireAuth, async (req, res) => {
   }
 });
 
+// AI-spend budget: vet-ingredients and the single-ingredient refresh share
+// it. Mounted after requireAuth, so it is keyed per admin identity, not per
+// network (the general per-IP /api limit applies as well).
+const vetIngredientsLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  keyGenerator: (req) => "user:" + String((req as any).user?.id ?? "unknown"),
+  message: { error: "Too many requests. Please wait a minute before trying again." },
+});
+
 // Admin API for ingredient analysis management
 app.get("/api/admin/ingredient-analyses/:name", requireAuth, async (req, res) => {
   try {
@@ -500,7 +509,7 @@ app.get("/api/admin/ingredient-analyses/:name", requireAuth, async (req, res) =>
   }
 });
 
-app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, async (req, res) => {
+app.post("/api/admin/ingredient-analyses/:name/refresh", requireAuth, vetIngredientsLimiter, async (req, res) => {
   try {
     if (!aiVettingService) {
       return res.status(503).json({ error: "AI Vetting Service not available" });
@@ -563,17 +572,9 @@ app.get("/api/admin/ingredient-analyses", requireAuth, async (req, res) => {
   }
 });
 
-const vetIngredientsLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many requests. Please wait a minute before trying again." },
-});
-
 // Admin-only (CLAUDE.md contract): vetting triggers AI/search spend and writes
 // to the shared analysis cache — not something anonymous callers may drive.
-app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, async (req, res) => {
+app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, jsonText, async (req, res) => {
   const parsedPayload = vetIngredientsSchema.safeParse(req.body);
   if (!parsedPayload.success) {
     res.status(400).json({
@@ -611,47 +612,30 @@ app.post("/api/vet-ingredients", requireAuth, vetIngredientsLimiter, async (req,
       const productType = payload.productType ?? "cosmetic";
       const analyses = await aiVettingService.analyzeIngredients(lines, productType);
       
-      // Enhance with citation search if available
-      const ingredients = await Promise.all(
-        analyses.map(async (analysis) => {
-          let sourceUrl = analysis.sourceUrl;
-          
-          // If citation service is available and URL doesn't look like a real EWG URL, try to find better citation
-          if (citationService) {
-            // Only search if the URL is NOT a proper EWG ingredient page (i.e., it's a search URL or generic URL)
-            const isProperEwgIngredientPage = sourceUrl.includes("ewg.org/skindeep/ingredients/") && !sourceUrl.includes("/search/");
-            // A generic-declaration verdict cites the regulation it rests on;
-            // a search hit for the class name would misattribute it
-            if (!isProperEwgIngredientPage && sourceUrl !== FSSAI_LABELLING_URL) {
-              try {
-                const betterUrl = await citationService.findBestCitation(analysis.name);
-                sourceUrl = betterUrl;
-              } catch (error) {
-                console.error(`Error finding citation for ${analysis.name}:`, error);
-                // Keep the original URL from AI
-              }
-            }
-          }
+      // The source URL is the one the pipeline chose (a curated registry page,
+      // the EWG page, or the regulation a generic declaration rests on). It is
+      // returned as is: a search-engine first hit used to replace it here.
+      const ingredients = analyses.map((analysis) => {
+        const sourceUrl = analysis.sourceUrl;
 
-          return {
-            id: cryptoRandomId(),
-            name: analysis.name,
-            status: analysis.status,
-            rationale: analysis.rationale,
-            sourceUrl,
-            originalStatus: analysis.status,
-            isOverride: false,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            // Include new fields if available (these may not be in the Ingredient type yet)
-            ...(analysis.description && { description: analysis.description }),
-            ...(analysis.edgeCases && { edgeCases: analysis.edgeCases }),
-            ...(analysis.ewgScore !== undefined && { ewgScore: analysis.ewgScore }),
-            ...(analysis.researchSources && { researchSources: analysis.researchSources }),
-            ...(analysis.suggestedMatches && { suggestedMatches: analysis.suggestedMatches }),
-          };
-        })
-      );
+        return {
+          id: cryptoRandomId(),
+          name: analysis.name,
+          status: analysis.status,
+          rationale: analysis.rationale,
+          sourceUrl,
+          originalStatus: analysis.status,
+          isOverride: false,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          // Include new fields if available (these may not be in the Ingredient type yet)
+          ...(analysis.description && { description: analysis.description }),
+          ...(analysis.edgeCases && { edgeCases: analysis.edgeCases }),
+          ...(analysis.ewgScore !== undefined && { ewgScore: analysis.ewgScore }),
+          ...(analysis.researchSources && { researchSources: analysis.researchSources }),
+          ...(analysis.suggestedMatches && { suggestedMatches: analysis.suggestedMatches }),
+        };
+      });
 
       const overallStatus = deriveOverallStatus(ingredients.map(i => i.status));
       const summary = buildSummary(overallStatus, ingredients.length);
@@ -802,15 +786,10 @@ app.get("*", (_req, res) => {
   });
 });
 
-// Global error handler middleware (must be last, before export)
-app.use((err: Error, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error("Unhandled error:", err);
-  res.status(500).json({
-    error: "Internal server error",
-    message: err.message || "An unexpected error occurred",
-    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
-  });
-});
+// Global error handler (must come after every route): client errors keep
+// their 4xx status, anything else is a 500 that never carries the message
+// outside development (middleware/errorHandler.ts)
+app.use(apiErrorHandler);
 
 // 404 handler for undefined routes
 app.use((req: express.Request, res: express.Response) => {
@@ -823,6 +802,19 @@ app.use((req: express.Request, res: express.Response) => {
 
 // Export app for Vercel serverless function
 export default app;
+
+// Once per cold start: key kinds and source names only, never a value or a
+// length (shared/supabaseKeys.ts).
+if (!process.env.VITEST) {
+  console.log(describeSupabaseKeys() + "; node=" + process.version);
+  const serverKeyKind = keyKind(supabaseServerKey());
+  if (serverKeyKind === "publishable" || serverKeyKind === "legacy-anon") {
+    console.error(
+      "❌ The Supabase server key is a PUBLIC key: RLS hides every row from the server. " +
+        "Set SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) to a server key.",
+    );
+  }
+}
 
 // Only listen on port when running locally (not in Vercel environment)
 if (process.env.VERCEL !== "1") {

@@ -88,15 +88,17 @@ vi.mock("../../server/storage/supabaseStorage.js", () => ({
   },
 }));
 vi.mock("../../server/services/aiVettingService.js", () => ({ AIVettingService: class {} }));
-vi.mock("../../server/services/citationService.js", () => ({ CitationService: class {} }));
 
-async function health() {
+async function healthResponse() {
   process.env.NODE_ENV = "production";
   process.env.SUPABASE_URL = "https://example.supabase.co";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "service-key";
   vi.resetModules(); // fresh module = fresh 60s memo
   const { default: app } = await import("../../server/index.js");
-  return (await request(app).get("/api/health")).body;
+  return request(app).get("/api/health");
+}
+async function health() {
+  return (await healthResponse()).body;
 }
 
 describe("GET /api/health — freshness over all statuses + latest run", () => {
@@ -108,16 +110,25 @@ describe("GET /api/health — freshness over all statuses + latest run", () => {
       lastCreatedAt: new Date(now - 30 * HOUR).toISOString(), // newest product is a draft
       lastPublishedAt: new Date(now - 100 * HOUR).toISOString(), // newest published: 4 days ago
     };
-    state.lastRun = null;
+    state.lastRun = {
+      job: "daily-ingest",
+      startedAt: new Date(now - 2 * HOUR).toISOString(),
+      finishedAt: new Date(now - 2 * HOUR + 240_000).toISOString(),
+      outcome: "ok",
+    };
     const body = await health();
     expect(body.status).toBe("ok");
+    expect(body.reasons).toEqual([]);
     expect(body.catalog).toMatchObject({ published: 45, drafts: 30, stale: false });
   });
 
   it("72h with no product of ANY status is still stale", async () => {
     const old = new Date(Date.now() - 80 * HOUR).toISOString();
     state.freshness = { published: 45, drafts: 30, lastCreatedAt: old, lastPublishedAt: old };
-    expect((await health()).catalog.stale).toBe(true);
+    const body = await health();
+    expect(body.catalog.stale).toBe(true);
+    expect(body.status).toBe("degraded");
+    expect(body.reasons).toContain("catalog_stale");
   });
 
   it("exposes the latest cron run — outcome and timing, never run detail", async () => {
@@ -131,13 +142,34 @@ describe("GET /api/health — freshness over all statuses + latest run", () => {
     expect(body.ingest).toMatchObject({ lastOutcome: "error", stale: false });
     expect(body.ingest.hoursSinceLastRun).toBeGreaterThan(1.9);
     expect(body.ingest).not.toHaveProperty("detail");
+    expect(body.warnings).toEqual(["last_run_error"]); // one bad run warns, never degrades on its own
   });
 
-  it("still answers ok when telemetry is unavailable", async () => {
+  it("answers 200 but degraded (no_scheduled_run) when no scheduled run is recorded", async () => {
     state.lastRun = null;
+    const res = await healthResponse();
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("degraded");
+    expect(res.body.reasons).toContain("no_scheduled_run");
+    expect(res.body.ingest).toBeNull();
+  });
+
+  it("keeps every existing field and adds only status/reasons/warnings", async () => {
+    const now = Date.now();
+    state.freshness = { published: 60, drafts: 71, lastCreatedAt: new Date(now - HOUR).toISOString(), lastPublishedAt: new Date(now - HOUR).toISOString() };
+    state.lastRun = { job: "daily-ingest", startedAt: new Date(now - 2 * HOUR).toISOString(), finishedAt: new Date(now - 2 * HOUR + 240_000).toISOString(), outcome: "ok" };
     const body = await health();
-    expect(body.status).toBe("ok");
-    expect(body.ingest).toBeNull();
+    expect(Object.keys(body).sort()).toEqual(["catalog", "ingest", "reasons", "status", "timestamp", "warnings"]);
+    expect(Object.keys(body.catalog).sort()).toEqual(["drafts", "lastCreatedAt", "lastPublishedAt", "published", "stale"]);
+    expect(Object.keys(body.ingest).sort()).toEqual(["hoursSinceLastRun", "lastOutcome", "lastRunAt", "stale"]);
+    expect(body).toMatchObject({ status: "ok", reasons: [], warnings: [] });
+  });
+
+  it("an empty public catalog is degraded (catalog_empty)", async () => {
+    state.freshness = { published: 0, drafts: 0, lastCreatedAt: null, lastPublishedAt: null };
+    const body = await health();
+    expect(body.status).toBe("degraded");
+    expect(body.reasons).toContain("catalog_empty");
   });
 });
 
@@ -145,10 +177,13 @@ describe("GET /api/health — failed reads are visible (review 2026-09-26)", () 
   it("an unreadable catalog is reported as an error, not as a missing field", async () => {
     state.catalogThrows = true;
     state.runLogThrows = true;
-    const body = await health();
+    const res = await healthResponse();
+    const body = res.body;
     state.catalogThrows = false;
     state.runLogThrows = false;
-    expect(body.status).toBe("ok"); // liveness still answers
+    expect(res.status).toBe(200); // liveness still answers
+    expect(body.status).toBe("degraded");
+    expect(body.reasons).toEqual(["catalog_unreadable", "run_log_unreadable"]);
     expect(body.catalog).toEqual({ error: "unavailable" });
     expect(body.ingest).toEqual({ error: "unavailable" });
   });

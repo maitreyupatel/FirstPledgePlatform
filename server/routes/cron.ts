@@ -6,9 +6,9 @@
  */
 
 import { Router, Request, Response } from "express";
-import { createHash, timingSafeEqual } from "node:crypto";
 import { OpenFoodFactsService, type OFFProduct } from "../services/openFoodFactsService";
 import { offServiceOptionsFromEnv, type DiscoveryRecord } from "../services/offHttp";
+import { secretsMatch } from "../utils/secretsMatch";
 import { AIVettingService } from "../services/aiVettingService";
 import { SupabaseStorage } from "../storage/supabaseStorage";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
@@ -43,22 +43,15 @@ import {
 } from "../services/ingestQueue";
 import { cacheWindows, planRefresh, type IngredientRef, type StaleRow } from "../services/cacheRefresh";
 import { withForcedRefresh } from "../services/analysisContext";
+import { PipelineRun } from "../services/pipelineRun";
+import { supabaseServerKey } from "../../shared/supabaseKeys";
 import type { ProductType } from "@shared/types";
 
 function offSourceToProductType(source: "food" | "beauty"): ProductType {
   return source === "food" ? "food" : "cosmetic";
 }
 
-/**
- * Constant-time string comparison. Hashing both sides first equalizes length,
- * so neither length nor content leaks through response timing.
- */
-function secretsMatch(provided: string, expected: string): boolean {
-  const providedHash = createHash("sha256").update(provided).digest();
-  const expectedHash = createHash("sha256").update(expected).digest();
-  return timingSafeEqual(providedHash, expectedHash);
-}
-
+// The CRON_SECRET comparison is constant-time: utils/secretsMatch.ts
 export function verifyCronSecret(req: Request, res: Response): boolean {
   const secret = process.env.CRON_SECRET;
   if (!secret) {
@@ -92,8 +85,8 @@ export function verifyCronSecret(req: Request, res: Response): boolean {
  *
  * - stopAfterMs: don't START a refresh after this much elapsed time. The
  *   margin is worst-case single-refresh latency, not a token buffer: one
- *   refresh can run 45s compound + 45s verification + retry headroom.
- * - fetchLimit: rows to pull, at ~25s per compound-grounded refresh.
+ *   refresh can run a pacing pause + one provider call + retry headroom.
+ * - fetchLimit: rows to pull, at ~25s per paced refresh.
  */
 export function computeRefreshBudget(rawBudgetMs: unknown): { stopAfterMs: number; fetchLimit: number } {
   const budgetMs = Number(rawBudgetMs) > 0 ? Number(rawBudgetMs) : 50_000;
@@ -164,6 +157,9 @@ export function buildCronRouter(
 
     // Durable run record (ingest_runs): Vercel cron logs are ephemeral.
     const runId = await startRun("daily-ingest", req);
+    // Per-run sticky failures and telemetry: handed to every analysis below
+    // and stored under ingest_runs.detail.pipeline (JSONB, no migration).
+    const run = new PipelineRun("daily-ingest");
 
     // 1 product per run to maximize ingredient coverage per product.
     // Cached ingredients = instant (no delay); fresh ones pay AI_CALL_DELAY_MS
@@ -375,6 +371,7 @@ export function buildCronRouter(
       const offProduct = item.product;
       // Abort when the budget is spent (buffer before the platform kill)
       if (Date.now() - startMs > budgetMs) {
+        run.stop("deadline");
         console.warn("[cron/daily-ingest] Approaching timeout — stopping early");
         for (let j = i; j < items.length; j++) await settle(items[j], { kind: "not_started" });
         break;
@@ -417,6 +414,7 @@ export function buildCronRouter(
         const analyses = await aiVettingService.analyzeIngredients(toAnalyze, productType, {
           deadlineAt: startMs + budgetMs,
           reserveMs: Math.min(60_000, Math.max(15_000, Math.floor(budgetMs / 4))),
+          run,
         });
 
         // One gate for the cron and the admin re-ingest (services/publishGate.ts):
@@ -479,11 +477,20 @@ export function buildCronRouter(
         }
         // Out of time: starting the next product would fire a fresh AI call
         // straight after this one's (no pacing pause) and cannot finish anyway
-        const dl = err as { deadline?: unknown; write?: unknown } | null;
+        const dl = err as { deadline?: unknown; write?: unknown; stopRun?: unknown } | null;
         if (dl && dl.deadline === true) {
+          run.stop("deadline");
           const progress = deadlineProgress(err);
           await settle(item, { kind: "deadline", write: dl.write === true, done: progress.done, total: progress.total });
           for (let j = i + 1; j < items.length; j++) await settle(items[j], { kind: "not_started" });
+          break;
+        }
+        // The provider is down for the rest of the run (rate limit, 401/403,
+        // every model gone): the service already recorded run.stoppedBy. That
+        // says nothing about this product, so it keeps its attempt, and the
+        // next product's fresh analyses would only fail the same way
+        if (dl && dl.stopRun === true) {
+          for (let j = i; j < items.length; j++) await settle(items[j], { kind: "not_started" });
           break;
         }
         await settle(item, { kind: "error", msg: err instanceof Error ? err.message : "unknown error" });
@@ -510,6 +517,7 @@ export function buildCronRouter(
       skipLabels: skipLabels,
       queue: queueCounts,
       queueError: queueError,
+      pipeline: run.toJSON(),
     });
     console.log(`[cron/daily-ingest] DONE in ${totalElapsed}s — ${results.filter(r => r.published).length} published`);
 
@@ -538,7 +546,7 @@ export function buildCronRouter(
     }
 
     const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const supabaseKey = supabaseServerKey();
     if (!supabaseUrl || !supabaseKey) {
       res.status(503).json({ error: "Supabase not configured" });
       return;
@@ -607,11 +615,24 @@ export function buildCronRouter(
     const failed: string[] = [];
     const refreshStartMs = Date.now();
 
-    for (const row of plan.picks) {
+    // One run for the whole job: sticky provider failures and telemetry
+    // (ingest_runs.detail.pipeline), shared by every refresh below.
+    const run = new PipelineRun("refresh-stale-ingredients");
+
+    for (let i = 0; i < plan.picks.length; i++) {
+      const row = plan.picks[i];
+      // The service stopped the run (rate limit, 401/403, every model gone):
+      // every further refresh would fail the same way
+      if (run.stopped) break;
+      // Each refresh is a fresh AI call, so space them as analyzeIngredients
+      // does (AI_CALL_DELAY_MS). Before the budget check below: a refresh is
+      // never started after the pause without the time to finish.
+      if (i > 0) await aiVettingService.pace();
       // Elapsed-time guard: never START a refresh that couldn't finish its
-      // worst case (compound + verification + retries) inside the budget —
+      // worst case (a pacing pause, one provider call and its retries) inside the budget —
       // being killed mid-write is the failure mode this protects against.
       if (Date.now() - refreshStartMs > stopAfterMs) {
+        run.stop("deadline");
         console.warn("[cron/refresh-stale] Budget exhausted — stopping early");
         break;
       }
@@ -619,16 +640,23 @@ export function buildCronRouter(
         const pt = (row.product_type || "cosmetic") as ProductType;
         // Forced: a row younger than the ingest reuse window would otherwise
         // come straight back from the cache while this run reports it renewed
-        await withForcedRefresh(() => aiVettingService.analyzeIngredient(row.ingredient_name, pt));
+        await withForcedRefresh(() => aiVettingService.analyzeIngredient(row.ingredient_name, pt, { run }));
         refreshed.push(`${row.ingredient_name} (${pt})`);
       } catch (err) {
         console.error(`[cron/refresh-stale] Failed for "${row.ingredient_name}":`, err);
         failed.push(row.ingredient_name);
+        // No provider left for this run: the remaining rows wait for next week
+        if ((err as { stopRun?: boolean } | null)?.stopRun === true) break;
       }
     }
 
     const refreshCounts = { refreshed: refreshed.length, failed: failed.length };
-    await finishRun(runId, ingestOutcome(refreshCounts), refreshCounts, { refreshed, failed, plan: planDetail });
+    await finishRun(runId, ingestOutcome(refreshCounts), refreshCounts, {
+      refreshed,
+      failed,
+      plan: planDetail,
+      pipeline: run.toJSON(),
+    });
     res.json({ refreshed: refreshed.length, failed: failed.length, names: refreshed });
   });
 

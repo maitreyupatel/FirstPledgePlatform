@@ -4,17 +4,21 @@
  *  1. INS-notation additives (Indian labels) resolve in the local registry —
  *     "Acidity Regulator (INS 296)" is Malic Acid, never a model guess
  *  2. Registry identities are injected into AI prompts as authoritative facts
- *  3. Compound search-grounded path is primary for unknown ingredients and
- *     falls back to the standard path on failure
- *  4. Verification gate: banned/low-confidence AI verdicts get a second
- *     opinion; disagreement takes the conservative status and caps confidence
+ *  3. No grounded (Compound) path: an ingredient the registry / EWG cannot
+ *     settle takes the plain provider call, and nothing requests the Groq REST
+ *     endpoint (groq/compound-mini was decommissioned 2026-09-21)
+ *  4. No second-opinion pass: a banned or low-confidence AI verdict is kept
+ *     and cached exactly as the provider gave it
  *  5. Opt-in batch analysis performs ONE model call for all uncached items
  *     while preserving registry status precedence
+ *  6. FoodSafetyService is registry-only whatever keys the service was given
+ *     (deleting Compound alone used to switch its own CSE fallback on)
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { FoodSafetyService } from "../../server/services/foodSafetyService.js";
-import { AIVettingService, IngredientAnalysis } from "../../server/services/aiVettingService.js";
+import { AIVettingService } from "../../server/services/aiVettingService.js";
+import { PipelineRun } from "../../server/services/pipelineRun.js";
 
 const { createMock } = vi.hoisted(() => ({ createMock: vi.fn() }));
 vi.mock("groq-sdk", () => ({
@@ -129,14 +133,6 @@ function buildService() {
   return { service, fakeAnalysisService, fakeProvider };
 }
 
-const groundedResult = {
-  status: "caution" as const,
-  rationale: "FSSAI search-grounded rationale",
-  description: "d",
-  edgeCases: "e",
-  confidence: 0.8,
-};
-
 // ── 2. Registry identity injected into prompts ───────────────────────────────
 
 describe("registry identity injection", () => {
@@ -155,93 +151,129 @@ describe("registry identity injection", () => {
   });
 });
 
-// ── 3. Compound grounded path: primary for unknowns, safe fallback ──────────
+// ── Production wiring: a service built with a key (SDK and fetch stubbed) ────
 
-describe("Compound search-grounded path", () => {
-  it("uses Compound for registry-miss ingredients and skips the plain provider", async () => {
-    const { service, fakeAnalysisService, fakeProvider } = buildService();
-    const fakeCompound = { analyzeWithSearch: vi.fn().mockResolvedValue(groundedResult) };
-    (service as any).compoundService = fakeCompound;
+/**
+ * A service built the way production builds it: with a Groq key (the SDK is
+ * mocked above). Only the cache and the pacing sleep are faked, so every
+ * request the pipeline makes lands on `createMock` (the plain model call) or
+ * on the fetch stub (everything else). Nothing here touches the network.
+ */
+function buildKeyedService(googleKeys = false) {
+  const fetchMock = vi.fn(async (_url: unknown, _init?: unknown) => ({
+    ok: false,
+    status: 503,
+    json: async () => ({}),
+    text: async () => "",
+  }));
+  vi.stubGlobal("fetch", fetchMock);
+
+  const service = new AIVettingService(
+    "groq",
+    "fake-key",
+    googleKeys ? "fake-google-key" : undefined,
+    googleKeys ? "fake-cx" : undefined,
+    false,
+  );
+  const fakeAnalysisService = {
+    normalizeIngredientName: (n: string) => n.toLowerCase().trim(),
+    getAnalysis: vi.fn().mockResolvedValue(null),
+    getAnalysesBatch: vi.fn().mockResolvedValue(new Map()),
+    shouldRefreshAnalysis: (a: any) => !a,
+    upsertAnalysis: vi.fn().mockResolvedValue(undefined),
+  };
+  (service as any).analysisService = fakeAnalysisService;
+  (service as any).sleep = vi.fn().mockResolvedValue(undefined);
+  return { service, fakeAnalysisService, fetchMock };
+}
+
+/** Requests to the Groq REST endpoint: only the removed Compound client made them. */
+const groqRestRequests = (fetchMock: { mock: { calls: unknown[][] } }) =>
+  fetchMock.mock.calls.filter(([url]) => String(url).includes("api.groq.com"));
+
+const plainVerdict = (over: Record<string, unknown> = {}) => ({
+  choices: [
+    {
+      message: {
+        content: JSON.stringify({
+          status: "caution",
+          rationale: "plain rationale",
+          description: "d",
+          edgeCases: "e",
+          confidence: 0.8,
+          ...over,
+        }),
+      },
+    },
+  ],
+});
+
+// ── 3. No grounded path: the plain provider call is the only AI call ─────────
+
+describe("registry-miss ingredients take the plain provider call only", () => {
+  beforeEach(() => {
+    createMock.mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("food: ONE plain model call and no request to the Groq REST (Compound) endpoint", async () => {
+    const { service, fakeAnalysisService, fetchMock } = buildKeyedService();
+    createMock.mockResolvedValue(plainVerdict());
 
     const result = await service.analyzeIngredient("mystery himalayan herb", "food");
 
-    expect(fakeCompound.analyzeWithSearch).toHaveBeenCalledTimes(1);
-    expect(fakeProvider.analyzeIngredient).not.toHaveBeenCalled();
-    expect(result.status).toBe("caution");
-    expect(result.rationale).toContain("search-grounded");
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(String(createMock.mock.calls[0][0].model)).not.toMatch(/compound/i);
+    expect(groqRestRequests(fetchMock)).toHaveLength(0);
+    expect(result.rationale).toBe("plain rationale");
     expect(fakeAnalysisService.upsertAnalysis).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to the standard path when Compound fails", async () => {
-    const { service, fakeProvider } = buildService();
-    const fakeCompound = { analyzeWithSearch: vi.fn().mockRejectedValue(new Error("compound down")) };
-    (service as any).compoundService = fakeCompound;
+  it("cosmetic: ONE plain model call and no request to the Groq REST (Compound) endpoint", async () => {
+    const { service, fakeAnalysisService, fetchMock } = buildKeyedService();
+    createMock.mockResolvedValue(plainVerdict());
 
-    const result = await service.analyzeIngredient("mystery himalayan herb", "food");
+    const result = await service.analyzeIngredient("mystery himalayan herb", "cosmetic");
 
-    expect(fakeProvider.analyzeIngredient).toHaveBeenCalledTimes(1);
-    expect(result.status).toBe("safe"); // from the plain provider
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(String(createMock.mock.calls[0][0].model)).not.toMatch(/compound/i);
+    expect(groqRestRequests(fetchMock)).toHaveLength(0);
+    expect(result.rationale).toBe("plain rationale");
+    expect(fakeAnalysisService.upsertAnalysis).toHaveBeenCalledTimes(1);
   });
 });
 
-// ── 4. Verification gate ─────────────────────────────────────────────────────
+// ── 4. No second-opinion pass ────────────────────────────────────────────────
 
-describe("verification gate (applyVerification)", () => {
-  const base: IngredientAnalysis = {
-    name: "test ingredient",
-    status: "banned",
-    rationale: "r",
-    description: "d",
-    edgeCases: "none",
-    sourceUrl: "",
-    confidence: 0.9,
-    productType: "cosmetic",
-  };
-
-  it("skips verification for confident non-banned verdicts", async () => {
-    const { service } = buildService();
-    const fakeCompound = { analyzeWithSearch: vi.fn() };
-    (service as any).compoundService = fakeCompound;
-
-    const result = await (service as any).applyVerification({ ...base, status: "safe" });
-    expect(fakeCompound.analyzeWithSearch).not.toHaveBeenCalled();
-    expect(result.status).toBe("safe");
+describe("no second-opinion pass (applyVerification removed)", () => {
+  beforeEach(() => {
+    createMock.mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
-  it("agreement raises confidence and keeps the status", async () => {
-    const { service } = buildService();
-    const fakeCompound = {
-      analyzeWithSearch: vi.fn().mockResolvedValue({ ...groundedResult, status: "banned", confidence: 0.85 }),
-    };
-    (service as any).compoundService = fakeCompound;
+  it.each([["food"], ["cosmetic"]] as const)(
+    "%s: a banned, low-confidence verdict is returned and cached exactly as the provider gave it",
+    async (productType) => {
+      const { service, fakeAnalysisService, fetchMock } = buildKeyedService();
+      createMock.mockResolvedValue(plainVerdict({ status: "banned", confidence: 0.5 }));
 
-    const result = await (service as any).applyVerification({ ...base, confidence: 0.5 });
-    expect(result.status).toBe("banned");
-    expect(result.confidence).toBeGreaterThanOrEqual(0.5);
-  });
+      const result = await service.analyzeIngredient("mystery himalayan herb", productType);
 
-  it("disagreement takes the conservative status, caps confidence, and flags for review", async () => {
-    const { service } = buildService();
-    const fakeCompound = {
-      analyzeWithSearch: vi.fn().mockResolvedValue({ ...groundedResult, status: "safe", confidence: 0.9 }),
-    };
-    (service as any).compoundService = fakeCompound;
-
-    const result = await (service as any).applyVerification(base);
-    expect(result.status).toBe("banned"); // conservative wins
-    expect(result.confidence).toBeLessThanOrEqual(0.5); // below the publish gate
-    expect(result.edgeCases).toContain("flagged for manual review");
-  });
-
-  it("keeps the primary verdict when verification itself fails", async () => {
-    const { service } = buildService();
-    const fakeCompound = { analyzeWithSearch: vi.fn().mockRejectedValue(new Error("down")) };
-    (service as any).compoundService = fakeCompound;
-
-    const result = await (service as any).applyVerification(base);
-    expect(result.status).toBe("banned");
-    expect(result.confidence).toBe(0.9);
-  });
+      expect(createMock).toHaveBeenCalledTimes(1);
+      expect(groqRestRequests(fetchMock)).toHaveLength(0);
+      expect(result.status).toBe("banned");
+      expect(result.confidence).toBe(0.5);
+      // No "[Independent search-grounded review ... flagged for manual review]" suffix
+      expect(result.edgeCases).toBe("e");
+      const cached = fakeAnalysisService.upsertAnalysis.mock.calls[0][2];
+      expect(cached.status).toBe("banned");
+      expect(cached.confidence).toBe(0.5);
+    },
+  );
 });
 
 // ── 5. Batch analysis ────────────────────────────────────────────────────────
@@ -253,6 +285,7 @@ describe("batch analysis (BATCH_ANALYSIS=true)", () => {
   });
   afterEach(() => {
     delete process.env.BATCH_ANALYSIS;
+    vi.unstubAllGlobals();
   });
 
   function batchResponse(names: string[]) {
@@ -344,5 +377,136 @@ describe("batch analysis (BATCH_ANALYSIS=true)", () => {
     await service.analyzeIngredients(["one-thing", "two-thing"], "food");
     // 2 sequential calls, no batch attempt
     expect(createMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("applies no verification pass to a banned, low-confidence batch item", async () => {
+    const { service, fakeAnalysisService, fetchMock } = buildKeyedService();
+    const names = ["mystery herb one", "mystery herb two", "mystery herb three", "mystery herb four"];
+    createMock.mockResolvedValue({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              results: names.map((n, i) => ({
+                name: n,
+                status: i === 0 ? "banned" : "safe",
+                rationale: `${n} batch rationale`,
+                description: "d",
+                edgeCases: "none",
+                confidence: i === 0 ? 0.5 : 0.9,
+              })),
+            }),
+          },
+        },
+      ],
+    });
+
+    const results = await service.analyzeIngredients(names, "food");
+
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(groqRestRequests(fetchMock)).toHaveLength(0);
+    expect(results[0].status).toBe("banned");
+    expect(results[0].confidence).toBe(0.5);
+    expect(results[0].edgeCases).toBe("none");
+    expect(fakeAnalysisService.upsertAnalysis).toHaveBeenCalledTimes(4);
+  });
+
+  it("leaves a degraded batch item uncached and analyzes it alone in the sequential loop", async () => {
+    const { service, fakeAnalysisService } = buildService();
+    (service as any).aiProvider = new GroqProvider("fake-key");
+    const run = new PipelineRun("t");
+
+    const names = ["mystery herb one", "mystery herb two", "mystery herb three", "mystery herb four"];
+    createMock
+      .mockResolvedValueOnce({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                // Item 2 has an invalid status: coerced to caution and flagged degraded
+                results: names.map((n, i) => ({
+                  name: n,
+                  status: i === 1 ? "trust_me" : "safe",
+                  rationale: `${n} batch rationale`,
+                  description: "d",
+                  edgeCases: "none",
+                  confidence: 0.8,
+                })),
+              }),
+            },
+          },
+        ],
+      })
+      .mockResolvedValue({
+        choices: [
+          { message: { content: JSON.stringify({ status: "caution", rationale: "sequential rationale", description: "d", edgeCases: "e", confidence: 0.7 }) } },
+        ],
+      });
+
+    const results = await service.analyzeIngredients(names, "food", { run });
+
+    // 1 batch call + ONE sequential call, for the degraded item only
+    expect(createMock).toHaveBeenCalledTimes(2);
+    expect(results[0].rationale).toBe("mystery herb one batch rationale");
+    expect(results[1].rationale).toBe("sequential rationale");
+    // Four rows were written; none is the coerced batch answer
+    const written = fakeAnalysisService.upsertAnalysis.mock.calls.map((c: any[]) => c[2].rationale);
+    expect(written).toHaveLength(4);
+    expect(written).toContain("sequential rationale");
+    expect(written).not.toContain("mystery herb two batch rationale");
+    expect(run.counts.degraded).toBe(1);
+  });
+
+  it("a rate limit on the batch call stops the run: the sequential fallback starts no call", async () => {
+    const { service, fakeAnalysisService } = buildService();
+    (service as any).aiProvider = new GroqProvider("fake-key");
+    const run = new PipelineRun("t");
+    // A Retry-After far beyond any wait we would accept: fail fast, no retry loop
+    createMock.mockRejectedValue(Object.assign(new Error("429 Rate limit reached"), { status: 429, headers: { "retry-after": "3600" } }));
+
+    const names = ["mystery herb one", "mystery herb two", "mystery herb three", "mystery herb four"];
+    await expect(service.analyzeIngredients(names, "food", { run })).rejects.toMatchObject({
+      provider: true,
+      stopRun: true,
+      kind: "run_stopped_rate_limit",
+    });
+
+    expect(createMock).toHaveBeenCalledTimes(1); // the batch call only
+    expect(run.stoppedBy).toBe("rate_limit");
+    expect(run.toJSON().providerErrors.rate_limit).toBe(1);
+    expect(fakeAnalysisService.upsertAnalysis).not.toHaveBeenCalled();
+  });
+});
+
+// ── 6. FoodSafetyService is registry-only ────────────────────────────────────
+
+describe("FoodSafetyService is registry-only (the F1 trap)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("never searches the web, whatever keys it is handed", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const keyed = new (FoodSafetyService as any)("fake-google-key", "fake-cx");
+
+    const data = await keyed.lookupFoodIngredient("mystery himalayan herb");
+
+    expect(data.found).toBe(false);
+    expect(data.source).toBe("not-found");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("AIVettingService wires it key-less even with Google keys configured", async () => {
+    // The Compound path's mere existence used to keep it registry-only. With
+    // that path gone the keys would have been handed over, and its own CSE
+    // fallback would have reported found=true, which makes the vetting
+    // service skip ResearchService.
+    const { service, fetchMock } = buildKeyedService(true);
+
+    const data = await (service as any).foodSafetyService.lookupFoodIngredient("mystery himalayan herb");
+
+    expect(data.found).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

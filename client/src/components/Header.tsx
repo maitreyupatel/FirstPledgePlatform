@@ -42,7 +42,6 @@ function ShieldLogo({ size = 28 }: { size?: number }) {
 const NAV_LINKS = [
   { href: "/products",     label: "Products",     isRoute: true },
   { href: "#how-it-works", label: "How It Works", isRoute: false },
-  { href: "#ingredients",  label: "Ingredients",  isRoute: false },
 ];
 
 export default function Header({ showAdminLink = false }: HeaderProps) {
