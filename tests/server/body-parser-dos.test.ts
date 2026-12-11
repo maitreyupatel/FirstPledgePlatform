@@ -173,7 +173,9 @@ describe("T3-T5: anonymous callers never reach a body parser", () => {
     expect((await sendExploit("post", "/some/page")).status).toBe(404);
     const health = await request(app).get("/api/health");
     expect(health.status).toBe(200);
-    expect(health.body.status).toBe("ok");
+    // Liveness only: this test's stub has no catalog or run log, so the verdict is "degraded"
+    // (status "ok" now means a healthy catalog and cron); what matters is that it still answers.
+    expect(["ok", "degraded"]).toContain(health.body.status);
   });
 
   it("T4: auth runs before parsing: an anonymous malformed body is a 401, not a parser error", async () => {
