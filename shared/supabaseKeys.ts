@@ -42,11 +42,25 @@ function base64UrlDecode(s: string): string {
   return atob(b64 + pad);
 }
 
+/**
+ * A secret key is the prefix plus a run of token characters, never just the
+ * prefix. Vercel exposes the commit message (and other free text) to Vite as
+ * VITE_VERCEL_* variables; a message that merely names "sb_secret_" is prose,
+ * not a key, and must not break the build. Real keys are far longer than 16.
+ */
+const SECRET_KEY_START = new RegExp("^sb_secret_[A-Za-z0-9_-]{16,}");
+const SECRET_KEY_ANYWHERE = new RegExp("sb_secret_[A-Za-z0-9_-]{16,}");
+
+/** True when a secret key appears anywhere in the text (padded, quoted, inside JSON). */
+export function containsSecretKey(text: string): boolean {
+  return SECRET_KEY_ANYWHERE.test(text);
+}
+
 export function keyKind(raw: string | undefined): SupabaseKeyKind {
   // Trimmed, so a padded value cannot slip past the build guard as "unrecognized"
   const value = (raw ?? "").trim();
   if (!value) return "missing";
-  if (value.indexOf("sb_secret_") === 0) return "secret";
+  if (SECRET_KEY_START.test(value)) return "secret";
   if (value.indexOf("sb_publishable_") === 0) return "publishable";
   const parts = value.split(".");
   if (parts.length === 3) {
@@ -82,7 +96,7 @@ export function assertNoServerKeyInClientEnv(env: Env): void {
   const bad = Object.keys(env).filter((k) => {
     if (k.indexOf("VITE_") !== 0) return false;
     const v = env[k] ?? "";
-    return SERVER_ONLY.indexOf(keyKind(v)) !== -1 || v.indexOf("sb_secret_") !== -1;
+    return SERVER_ONLY.indexOf(keyKind(v)) !== -1 || containsSecretKey(v);
   });
   if (bad.length > 0) {
     throw new Error(

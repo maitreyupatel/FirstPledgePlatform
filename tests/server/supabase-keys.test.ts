@@ -21,6 +21,7 @@ import path from "node:path";
 import {
   assertNoServerKeyInClientEnv,
   describeSupabaseKeys,
+  containsSecretKey,
   keyKind,
   supabasePublicKey,
   supabaseServerKey,
@@ -129,6 +130,27 @@ describe("assertNoServerKeyInClientEnv (Vite build guard)", () => {
   it("refuses a padded or embedded secret key", () => {
     expect(() => assertNoServerKeyInClientEnv({ VITE_X: `  ${SECRET}` })).toThrow(/VITE_X/);
     expect(() => assertNoServerKeyInClientEnv({ VITE_CFG: JSON.stringify({ key: SECRET }) })).toThrow(/VITE_CFG/);
+  });
+
+  // Regression: Vercel hands Vite the commit message as VITE_VERCEL_GIT_COMMIT_MESSAGE.
+  // PR #21's preview build failed because its message named "sb_secret_" in prose.
+  it("does not mistake prose that names the key prefix for a key (Vercel's commit-message variable)", () => {
+    const message =
+      "supabase: new API key names\n\nSwitch to the new sb_publishable_/sb_secret_ keys; " +
+      "the guard refuses a VITE_* value that contains an sb_secret_ key anywhere.";
+    expect(containsSecretKey(message)).toBe(false);
+    expect(keyKind(message)).toBe("unrecognized");
+    expect(() =>
+      assertNoServerKeyInClientEnv({
+        VITE_VERCEL_GIT_COMMIT_MESSAGE: message,
+        VITE_VERCEL_URL: "project-git-branch-team.vercel.app",
+        VITE_VERCEL_ENV: "preview",
+      }),
+    ).not.toThrow();
+    // ...while a real key hidden in the same kind of text is still refused
+    expect(() => assertNoServerKeyInClientEnv({ VITE_VERCEL_GIT_COMMIT_MESSAGE: `${message} ${SECRET}` })).toThrow(
+      /VITE_VERCEL_GIT_COMMIT_MESSAGE/,
+    );
   });
 
   it("allows the publishable key, the legacy anon key and empty values", () => {
