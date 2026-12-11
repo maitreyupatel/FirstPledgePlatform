@@ -12,7 +12,7 @@ Trust-as-a-Service platform for product safety verification.
    ```
 
 2. Fill in your actual API keys and configuration in `.env`:
-   - **Supabase**: Get keys from [Supabase Dashboard](https://app.supabase.com) > Settings > API
+   - **Supabase**: Get the publishable and secret keys from [Supabase Dashboard](https://app.supabase.com) > Settings > API Keys (the legacy anon / service_role keys still work as a fallback until Supabase ends them on 2026-12-31)
    - **AI Provider**: Choose one and get the API key:
      - **Groq** (recommended, free tier): [console.groq.com](https://console.groq.com)
      - **OpenAI**: [platform.openai.com](https://platform.openai.com/api-keys)
