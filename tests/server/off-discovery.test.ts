@@ -286,6 +286,22 @@ describe("failing everywhere", () => {
     const sal = slots(records).find((s) => s.via === "sal")!;
     expect(sal).toMatchObject({ outcome: "error", reason: "reads_failed", readsFailed: 1 });
   });
+
+  it("OFF cooling refuses the confirming read: the SAL slot is a failure (reads_failed), not a dry answer", async () => {
+    const records: DiscoveryRecord[] = [];
+    const hit = { code: "8901000000011", product_name: "Acme Crunchy Bar", brands: ["xx:acme"], ingredients_text_en: FOOD_TEXT, image_front_url: "x" };
+    const t = service(ODD, (url) => {
+      if (OFF_SEARCH(url)) return res(403, "<html>Forbidden</html>", HTML); // blocked: OFF cools for the whole run
+      if (SAL_SEARCH(url)) return res(200, { count: 1, hits: [hit] }, J);
+      return emptyPage();
+    });
+    const found = await t.s.fetchDailyProducts(1, undefined, (r) => records.push(r), { deadlineAt: ODD + 56_000 });
+    expect(found).toEqual([]);
+    expect(count(t.urls(), OFF_READ)).toBe(0); // nothing is sent to a host that is cooling
+    const sal = slots(records).filter((s) => s.via === "sal");
+    expect(sal.length).toBeGreaterThan(0);
+    expect(sal[0]).toMatchObject({ outcome: "error", reason: "reads_failed" });
+  });
 });
 
 describe("beauty day: India-wide Open Beauty Facts", () => {
@@ -430,6 +446,20 @@ describe.each(DATES)("existing sourcing expectations on %s", (_name, t0) => {
     const found = await t.s.fetchDailyProducts(1);
     expect(found.length).toBeGreaterThan(0);
     expect(found[0].brand).toBe("Amul Fresh");
+  });
+
+  it("a malformed record (null, non-string fields) costs that record, not the page or the run", async () => {
+    const milk = offProduct("8901030700001", "Toned Milk", "Amul Fresh", "Toned milk, vitamin A, vitamin D, stabilizer");
+    const bad: unknown[] = [
+      null,
+      7,
+      "x",
+      { _id: "8901030700002", product_name_en: 123, ingredients_text_en: ["a, b"], brands: ["Britannia"] },
+      { _id: "8901030700003", product_name: {}, ingredients_text: 5, image_front_url: 9, categories: 1 },
+    ];
+    const t = service(t0, (u) => (u.indexOf("world.openfoodfacts.org/api/v2/search") >= 0 ? ok(bad.concat([milk])) : u.indexOf("/api/v2/search") >= 0 ? ok([]) : notFound()));
+    const found = await t.s.fetchDailyProducts(1);
+    expect(found.map((p) => p.brand)).toContain("Amul Fresh");
   });
 
   it("does not let gated top-of-page products hide an eligible one below them (OBF holds it; OFF and SAL stay unused)", async () => {

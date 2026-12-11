@@ -229,6 +229,11 @@ function offReadUrl(code: string): string {
   return FOOD_API_BASE + "/api/v2/product/" + code + "?fields=" + READ_FIELDS;
 }
 
+/** A string field of an untrusted OFF/SAL record: anything else reads as empty. */
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
 function isIndiaFood(p: { countries_tags?: string[]; product_type?: string } | undefined): boolean {
   if (!p || !Array.isArray(p.countries_tags) || p.countries_tags.indexOf("en:india") < 0) return false;
   return !p.product_type || p.product_type === "food";
@@ -515,7 +520,12 @@ export class OpenFoodFactsService {
         continue;
       }
       if (!run.http.canSend("read", "off")) {
-        bump(t, "read_budget");
+        // A read that was refused is a read that did not happen. With OFF
+        // cooling (throttled or blocked) the SAL answer cannot be confirmed, so
+        // the slot must not pass as an answered, dry one (slot() reports a slot
+        // with failed reads and nothing eligible as an error).
+        bump(t, run.http.isCooling("off") ? "read_unavailable" : "read_budget");
+        t.readsFailed++;
         return;
       }
       const rd = await run.http.request({ host: "off", kind: "read", url: offReadUrl(code), label: t.label + ":read" });
@@ -666,10 +676,13 @@ export class OpenFoodFactsService {
   }
 
   private isUsable(p: OFFApiProduct): boolean {
-    const name = (p.product_name_en || p.product_name)?.trim();
+    // OFF and SAL payloads are untrusted: a record that is not an object, or has
+    // a non-string text field, costs that record, never the page or the run
+    if (!p || typeof p !== "object") return false;
+    const name = str(p.product_name_en).trim() || str(p.product_name).trim();
     // Accept if either English or local-language ingredient text is usable
-    const textEn = p.ingredients_text_en?.trim();
-    const textLocal = p.ingredients_text?.trim();
+    const textEn = str(p.ingredients_text_en).trim();
+    const textLocal = str(p.ingredients_text).trim();
     const text = textEn || textLocal;
     if (!name || !text || text.length < 15) return false;
     const letterRatio = (text.match(/[a-zA-Z]/g) || []).length / text.length;
@@ -680,18 +693,18 @@ export class OpenFoodFactsService {
 
   private normalize(p: OFFApiProduct, source: "food" | "beauty"): OFFProduct {
     // Prefer English ingredient text — avoids French/German ingredient names on display
-    const ingredientsText = p.ingredients_text_en?.trim() || p.ingredients_text?.trim() || "";
+    const ingredientsText = str(p.ingredients_text_en).trim() || str(p.ingredients_text).trim();
     // Prefer English product name
-    const name = this.cleanName(p.product_name_en?.trim() || p.product_name || "Unknown Product");
+    const name = this.cleanName(str(p.product_name_en).trim() || str(p.product_name).trim() || "Unknown Product");
 
     return {
       id: p._id,
       barcode: p._id,
       name,
-      brand: this.cleanName(p.brands ?? "Unknown Brand"),
-      imageUrl: p.image_front_url ?? "",
+      brand: this.cleanName(typeof p.brands === "string" ? p.brands : "Unknown Brand"),
+      imageUrl: str(p.image_front_url),
       ingredientsText,
-      categories: p.categories ?? "",
+      categories: str(p.categories),
       categoryTags: Array.isArray(p.categories_tags) ? p.categories_tags : undefined,
       source,
     };
